@@ -1,0 +1,339 @@
+"""FastMCP Server for Roshi's Google Meet MCP (stdio + Streamable HTTP).
+
+Exposes 20 tools covering:
+  - Diagnostics (`meet_doctor`)
+  - Multi-AI Identity Management (`list_identities`, `manage_identity`, `connect_browser_profile`)
+  - Phase 1 & Phase 2 Local Lip-Sync Video Engine (`prepare_identity_avatar`, `manage_lipsync_engine`)
+  - Live Google Meet Participation (`join_meeting`, `leave_meeting`, `get_meeting_state`,
+    `set_participation_mode`, `meeting_action`, `speak_in_meeting`, `approve_queued_speech`)
+  - Captions, Chat, Vault Search & SHA-256 Exports (`read_meeting_captions`, `read_meeting_chat`,
+    `send_meeting_chat`, `search_meetings`, `export_meeting_bundle`)
+  - Policy, Hosting & Native Desktop Studio (`manage_policy`, `manage_hosting`, `open_dashboard`)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+
+from . import CANONICAL_URL, DEFAULT_DASHBOARD_PORT, SERVICE_ID, SERVICE_NAME, VERSION
+from .desktop_app import open_dashboard_window
+from .hosting import disable_intranet, enable_intranet, get_hosting_status, rotate_token
+from .identities import delete_identity, get_identity, list_identities, set_default_identity, upsert_identity
+from .lipsync_engine import (
+    prepare_identity_avatar,
+    probe_gpu,
+    probe_lipsync_capabilities,
+    resolve_effective_video_tier,
+    setup_tier2_lipsync_backend,
+)
+from .meet_controller import MeetController, get_browser_diagnostics
+from .policy import MeetPolicy, load_policy, save_policy
+from .process_identity import apply_current_process_identity
+from .roshi_ecosystem import ensure_service_started_via_server_manager, is_local_dashboard_healthy
+
+mcp = FastMCP(SERVICE_ID)
+_CONTROLLER = MeetController()
+
+
+def _json(obj: Any) -> str:
+    return json.dumps(obj, indent=2, default=str)
+
+
+@mcp.tool()
+def meet_doctor() -> str:
+    """Check Google Meet MCP health: AI identities, Chrome/TWiN's Bridge status, Phase 1/2 lip-sync GPU VRAM, policy, ecosystem, and vault."""
+    return _json(_CONTROLLER.doctor())
+
+
+@mcp.tool()
+def list_ai_identities() -> str:
+    """List all configured AI/participant identities (email, Chrome profile, voice profile, canonical avatar, video mode, accent color)."""
+    return _json(list_identities())
+
+
+@mcp.tool()
+def manage_identity(
+    action: str = "list",
+    identity_id: str = "",
+    display_name: str = "",
+    email: str = "",
+    browser_id: str = "chrome",
+    profile_directory: str = "",
+    voice_profile: str = "",
+    avatar_image_path: str = "",
+    idle_loop_path: str = "",
+    accent_color: str = "#38bdf8",
+    video_mode: str = "auto",
+    participation_mode: str = "whisper_approval",
+    ai_disclosure_badge: str = "AI",
+    bio: str = "",
+    set_as_default: bool = False,
+) -> str:
+    """Create, update, delete, get, or set default for an AI identity (`action='list'|'get'|'create'|'update'|'delete'|'set_default'`).
+
+    Every AI should join Google Meet under its own Google email, isolated Chrome profile, voice profile, and canonical identity avatar.
+    """
+    act = str(action or "list").strip().lower()
+    if act == "list":
+        return _json(list_identities())
+    if act == "get":
+        return _json({"identity": get_identity(identity_id or None)})
+    if act in ("create", "update", "upsert"):
+        rec = upsert_identity(
+            identity_id=identity_id,
+            display_name=display_name,
+            email=email,
+            browser_id=browser_id,
+            profile_directory=profile_directory,
+            voice_profile=voice_profile,
+            avatar_image_path=avatar_image_path,
+            idle_loop_path=idle_loop_path,
+            accent_color=accent_color,
+            video_mode=video_mode,
+            participation_mode=participation_mode,
+            ai_disclosure_badge=ai_disclosure_badge,
+            bio=bio,
+            set_as_default=set_as_default,
+        )
+        return _json({"status": "saved", "identity": rec})
+    if act == "delete":
+        return _json(delete_identity(identity_id))
+    if act == "set_default":
+        return _json(set_default_identity(identity_id))
+    raise ValueError(f"Unknown action '{act}'. Expected: list, get, create, update, delete, set_default.")
+
+
+@mcp.tool()
+def connect_browser_profile(browser_id: str = "chrome", profile_directory: str = "") -> str:
+    """Inspect installed Chromium browsers, local Chrome profiles (by email), and TWiN's Bridge readiness for Google Meet."""
+    return _json(get_browser_diagnostics(browser_id=browser_id, profile_directory=profile_directory))
+
+
+@mcp.tool()
+def prepare_avatar(identity_id: str = "", width: int = 480, height: int = 360) -> str:
+    """Run one-time local avatar prep for an AI identity (normalizes canonical portrait to 480x360 & 384x384 + face/mouth anchor cache for Phase 1 & Phase 2 lip-sync)."""
+    ident = get_identity(identity_id or None)
+    if not ident:
+        raise ValueError("Identity not found. Create an AI identity first with manage_identity.")
+    return _json(prepare_identity_avatar(ident, width=width, height=height))
+
+
+@mcp.tool()
+def manage_lipsync_engine(
+    action: str = "status",
+    backend: str = "musetalk",
+    video_mode: str = "auto",
+    dry_run: bool = True,
+    confirm: bool = False,
+) -> str:
+    """Inspect GPU/VRAM & Phase 1/Phase 2 lip-sync readiness, resolve effective tier, or install a Tier 2 neural lip-sync backend (`action='status'|'probe_gpu'|'resolve_tier'|'setup_tier2'`).
+
+    `setup_tier2` defaults to `dry_run=True` preview; pass `dry_run=False, confirm=True` only when explicitly authorized.
+    """
+    act = str(action or "status").strip().lower()
+    if act == "status":
+        return _json(probe_lipsync_capabilities())
+    if act == "probe_gpu":
+        return _json(probe_gpu())
+    if act == "resolve_tier":
+        return _json(resolve_effective_video_tier(requested_mode=video_mode, preferred_backend=backend))
+    if act == "setup_tier2":
+        return _json(setup_tier2_lipsync_backend(backend=backend, dry_run=dry_run, confirm=confirm))
+    raise ValueError(f"Unknown action '{act}'. Expected: status, probe_gpu, resolve_tier, setup_tier2.")
+
+
+@mcp.tool()
+def join_meeting(
+    meeting_url_or_code: str,
+    identity_id: str = "",
+    participation_mode: str = "",
+    video_mode: str = "",
+    title: str = "",
+    muted: bool = True,
+    camera_on: bool = True,
+    dry_run: bool = True,
+    confirm_join: bool = False,
+) -> str:
+    """Preview (`dry_run=True` default) or join a Google Meet call as the chosen AI identity (in its own Google email/Chrome profile with WebRTC mic & lip-sync avatar camera injected)."""
+    return _json(
+        _CONTROLLER.join_meeting(
+            meeting_url_or_code=meeting_url_or_code,
+            identity_id=identity_id or None,
+            participation_mode=participation_mode,
+            video_mode=video_mode,
+            title=title,
+            muted=muted,
+            camera_on=camera_on,
+            dry_run=dry_run,
+            confirm_join=confirm_join,
+        )
+    )
+
+
+@mcp.tool()
+def leave_meeting(session_id: str) -> str:
+    """Leave an active Google Meet session, stop speaking, and cleanly restore the browser tab indicator."""
+    return _json(_CONTROLLER.leave_meeting(session_id))
+
+
+@mcp.tool()
+def get_meeting_state(session_id: str) -> str:
+    """Poll live Google Meet state: active speaker, participant roster, new live captions (saved to vault), hand-raise/mic/cam state, and speech approval queue."""
+    return _json(_CONTROLLER.poll_meeting_state(session_id))
+
+
+@mcp.tool()
+def set_participation_mode(session_id: str, mode: str) -> str:
+    """Switch a meeting's speaking etiquette mode: `whisper_approval`, `raise_hand_queue`, or `live_conversational`."""
+    return _json(_CONTROLLER.set_participation_mode(session_id, mode))
+
+
+@mcp.tool()
+def meeting_action(session_id: str, action: str, reaction: str = "") -> str:
+    """Perform a live Google Meet control action: `raise_hand`, `lower_hand`, `mute`, `unmute`, `camera_on`, `camera_off`, `react`, `stop_speaking`, or `toggle_captions`."""
+    return _json(_CONTROLLER.meeting_action(session_id, action, reaction=reaction))
+
+
+@mcp.tool()
+def speak_in_meeting(
+    session_id: str,
+    text: str,
+    raise_hand_first: bool = False,
+    dry_run: bool = True,
+    confirm_speak: bool = False,
+) -> str:
+    """Preview (`dry_run=True`), queue for approval, or speak aloud in Google Meet using the AI's locked `roshi-speech-mcp` voice profile and synchronized lip-sync avatar."""
+    return _json(
+        _CONTROLLER.queue_or_speak(
+            session_id=session_id,
+            text=text,
+            raise_hand_first=raise_hand_first,
+            dry_run=dry_run,
+            confirm_speak=confirm_speak,
+        )
+    )
+
+
+@mcp.tool()
+def approve_queued_speech(utterance_id: str, approve: bool = True, edited_text: str = "") -> str:
+    """Approve (synthesize + speak live with lip-sync) or reject a pending utterance in the speech approval queue."""
+    return _json(_CONTROLLER.approve_queued_speech(utterance_id, approve=approve, edited_text=edited_text))
+
+
+@mcp.tool()
+def read_meeting_captions(session_id: str, sync_live: bool = True, limit: int = 50) -> str:
+    """Read speaker-attributed live captions captured from a Google Meet session."""
+    if sync_live:
+        _CONTROLLER.poll_meeting_state(session_id)
+    return _json({"session_id": session_id, "captions": _CONTROLLER.vault.list_captions(session_id, limit=limit)})
+
+
+@mcp.tool()
+def read_meeting_chat(session_id: str, sync_live: bool = True, limit: int = 50) -> str:
+    """Read in-call Google Meet chat messages from a session."""
+    return _json(_CONTROLLER.read_chat(session_id, sync_live=sync_live, limit=limit))
+
+
+@mcp.tool()
+def send_meeting_chat(session_id: str, text: str, dry_run: bool = True, confirm_send: bool = False) -> str:
+    """Preview (`dry_run=True` default) or send an in-call Google Meet chat message."""
+    return _json(_CONTROLLER.send_chat(session_id=session_id, text=text, dry_run=dry_run, confirm_send=confirm_send))
+
+
+@mcp.tool()
+def search_meetings(query: str, limit: int = 25) -> str:
+    """Full-text FTS5 search across all vaulted Google Meet transcripts, live captions, in-call chat messages, and meetings."""
+    return _json(_CONTROLLER.vault.search(query, limit=limit))
+
+
+@mcp.tool()
+def export_meeting_bundle(session_id: str) -> str:
+    """Export a SHA-256 verified Markdown + JSON meeting archive bundle (captions, chat, participants, AI utterances, manifest)."""
+    return _json(_CONTROLLER.vault.export_meeting_bundle(session_id))
+
+
+@mcp.tool()
+def manage_policy(
+    action: str = "get",
+    require_confirm_before_join: bool | None = None,
+    require_confirm_before_speak: bool | None = None,
+    allow_live_conversational: bool | None = None,
+    allow_chat_send: bool | None = None,
+    allow_reactions_and_hand_raise: bool | None = None,
+    allow_audio_recording: bool | None = None,
+    ai_disclosure_required: bool | None = None,
+    barge_in_auto_mute: bool | None = None,
+    ignored_meeting_codes: list[str] | None = None,
+    ignored_participants: list[str] | None = None,
+) -> str:
+    """View or update the Google Meet privacy & etiquette policy (respects CLI policy lock)."""
+    pol = load_policy()
+    if str(action or "get").strip().lower() == "get":
+        return _json(pol.to_dict())
+    updates = {
+        "require_confirm_before_join": require_confirm_before_join,
+        "require_confirm_before_speak": require_confirm_before_speak,
+        "allow_live_conversational": allow_live_conversational,
+        "allow_chat_send": allow_chat_send,
+        "allow_reactions_and_hand_raise": allow_reactions_and_hand_raise,
+        "allow_audio_recording": allow_audio_recording,
+        "ai_disclosure_required": ai_disclosure_required,
+        "barge_in_auto_mute": barge_in_auto_mute,
+        "ignored_meeting_codes": ignored_meeting_codes,
+        "ignored_participants": ignored_participants,
+    }
+    data = pol.to_dict()
+    for k, v in updates.items():
+        if v is not None:
+            data[k] = v
+    saved = save_policy(MeetPolicy.from_dict(data))
+    return _json(saved.to_dict())
+
+
+@mcp.tool()
+def manage_hosting(action: str = "status", require_auth: bool = True, port: int = DEFAULT_DASHBOARD_PORT) -> str:
+    """Manage Local-Only / Intranet (LAN) hosting and Studio daemon (`status`|`enable_intranet`|`disable_intranet`|`start`|`stop`|`rotate_token`)."""
+    act = str(action or "status").strip().lower()
+    if act == "enable_intranet":
+        return _json(enable_intranet(require_auth=require_auth, port=port))
+    if act == "disable_intranet":
+        return _json(disable_intranet(port=port))
+    if act == "rotate_token":
+        return _json(rotate_token(port=port))
+    if act == "start":
+        sm = ensure_service_started_via_server_manager(port=port)
+        if not sm.get("already_running") and not sm.get("started") and not is_local_dashboard_healthy(port=port):
+            kwargs: dict[str, Any] = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "stdin": subprocess.DEVNULL}
+            if sys.platform == "win32":
+                kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            else:
+                kwargs["start_new_session"] = True
+            subprocess.Popen([sys.executable, "-m", "google_meet_mcp.cli", "hosting", "start", "--port", str(int(port))], **kwargs)
+        return _json({"status": "starting_or_running", "canonical_url": f"{CANONICAL_URL}/", "hosting": get_hosting_status(port=port)})
+    return _json(get_hosting_status(port=port))
+
+
+@mcp.tool()
+def open_dashboard(port: int = DEFAULT_DASHBOARD_PORT) -> str:
+    """Open Roshi's Google Meet Studio as a standalone desktop app window at `https://roshi.meet.local/`."""
+    return _json(open_dashboard_window(port=port))
+
+
+def main() -> None:
+    apply_current_process_identity(SERVICE_ID, SERVICE_NAME)
+    transport = os.environ.get("ROSHI_MEET_MCP_TRANSPORT", "stdio").strip().lower()
+    if transport in ("streamable-http", "http"):
+        mcp.run(transport="streamable-http")
+    else:
+        mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

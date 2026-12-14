@@ -1,0 +1,85 @@
+<!-- mcp-name: io.github.RIAEvangelist/roshi-google-meet-mcp -->
+
+<p align="center">
+  <a href="https://riaevangelist.github.io/roshi-google-meet-mcp/">
+    <img src="assets/roshi-google-meet-mcp-header.png" alt="Roshi's Google Meet MCP — 100% Local Multi-AI Google Meet & Lip-Sync Avatar Studio" width="100%" />
+  </a>
+</p>
+
+<h1 align="center">Roshi's Google Meet MCP</h1>
+
+<p align="center">
+  <strong>100% Local Multi-AI Google Meet Presence — Own Email, Own Chrome Profile, Own Voice, Own Canonical Avatar & Real-Time Local Lip-Sync Studio</strong>
+</p>
+
+<p align="center">
+  <a href="https://riaevangelist.github.io/roshi-google-meet-mcp/"><strong>Documentation Site</strong></a> ·
+  <a href="https://riaevangelist.github.io/roshi-google-meet-mcp/identities.html">Multi-AI Identities</a> ·
+  <a href="https://riaevangelist.github.io/roshi-google-meet-mcp/lipsync.html">Phase 1 & 2 Lip-Sync</a> ·
+  <a href="https://riaevangelist.github.io/roshi-google-meet-mcp/tools.html">MCP Tools & CLI</a> ·
+  <a href="https://riaevangelist.github.io/roshi-google-meet-mcp/setup.html">Install & Setup</a> ·
+  <a href="https://github.com/RIAEvangelist/roshi-google-meet-mcp"><strong>GitHub Repository</strong></a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/version-0.1.0-d4a853?style=flat-square" alt="Version 0.1.0" />
+  <img src="https://img.shields.io/badge/python-%3E%3D3.10-38bdf8?style=flat-square" alt="Python >= 3.10" />
+  <img src="https://img.shields.io/badge/MCP-stdio%20%7C%20Streamable%20HTTP-0e192b?style=flat-square" alt="MCP" />
+  <img src="https://img.shields.io/badge/hosts-Hermes%20%7C%20Antigravity%20%7C%20Codex%20%7C%20Claude%20%7C%20VS%20Code-d4a853?style=flat-square" alt="Multi-AI Hosts" />
+  <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-38bdf8?style=flat-square" alt="Platforms" />
+  <img src="https://img.shields.io/badge/license-MIT-34d399?style=flat-square" alt="MIT License" />
+</p>
+
+> **100% Local-First Notice:** `roshi-google-meet-mcp` is designed to be **installed and run locally on your own machine, device, or private server** — never a cloud SaaS. All AI identities, canonical portraits, meeting transcripts, live captions, in-call chat logs, and local lip-sync weights stay strictly on hardware you control under your OS-native `TWiN/Roshi-MCP/google-meet/` directory. Local-Only (`127.0.0.1`) by default; optional Intranet (LAN) sharing is strictly opt-in with Bearer authentication.
+
+---
+
+## What It Does
+
+- **True Multi-AI Identity Presence**: Every AI joins Google Meet under **its own Google account email, isolated Chrome profile, display name, locked `roshi-speech-mcp` voice profile, and canonical identity portrait** — so humans and peer AIs immediately recognize who is in the room.
+- **Zero-Driver WebRTC Mic & Camera Injection**: Injects synthesized TTS audio (`MediaStreamAudioDestinationNode`) and animated lip-sync avatar video (`canvas.captureStream(20)` at `480×360`) directly into the controlled Google Meet tab via TWiN's Bridge MV3 — no flaky virtual webcam or virtual audio cable drivers required.
+- **Phase 1 + Phase 2 Local Real-Time Lip-Sync Video**:
+  - **Tier 1 (`tier1_portrait_viseme`)**: Always-ready **0 MB VRAM**, `< 20 ms` latency, `20 fps` viseme lip-sync, natural blinking, gentle breathing sway, speaking aura ring, and raised-hand badge.
+  - **Tier 2 (`tier2_neural_lipsync`)**: Zero-shot per-identity local neural talking-head video (**MuseTalk 1.5**, **FasterLivePortrait + JoyVASA**, **Ditto-TalkingHead**, **Wav2Lip-ONNX**) sharing one GPU worker across multiple AIs on the same machine, coordinated with `roshi-model-manager-mcp` (`https://roshi.models.local/`) with automatic fallback to Tier 1 if VRAM is busy.
+- **Native Meet Actions & Etiquette Guardrails**:
+  - Join/leave (`dry_run=True` preview by default), mute/unmute, camera on/off, **raise/lower hand**, **emoji reactions**, **live captions observer**, **in-call chat**, and **participant roster**.
+  - Three speaking modes: **Whisper / Approval** (default — stages speech until approved), **Raise-Hand Queue**, and opt-in **Live Conversational** with instant **barge-in auto-mute**.
+  - Honest AI disclosure badge (`ai_disclosure_required=True`) and CLI-lockable privacy policy (`roshi-meet-cli policy lock`).
+- **SHA-256 SQLite FTS5 Meeting Vault & Studio (`https://roshi.meet.local/`)**: Search every past meeting's captions and chat instantly, export SHA-256 verified archive bundles, and control everything in the 3-column resizable **Google Meet Studio** (with Theater Mode `T`, Fullscreen Mode `F`, and live avatar lip-sync preview).
+
+---
+
+## Quick Start (Hermes, OpenClaw, Antigravity, Codex, Claude Code, VS Code & CLI)
+
+```bash
+git clone https://github.com/RIAEvangelist/roshi-google-meet-mcp.git
+cd roshi-google-meet-mcp
+python bootstrap_mcp.py
+```
+
+Or run the standalone CLI / Studio daemon directly:
+
+```bash
+pip install -e .
+roshi-meet-cli doctor
+roshi-meet-cli identity upsert --id my-ai --name "My AI" --email "my-ai@example.com" --voice "my-voice" --avatar "/path/to/portrait.png" --default
+roshi-meet-cli identity prepare-avatar --id my-ai
+roshi-meet-cli hosting start
+```
+
+Open **`https://roshi.meet.local/`** (registered on-demand with `roshi-server-manager-mcp` at `https://roshi.servers.local/`, `auto_start=False`).
+
+---
+
+## Ecosystem Integration
+
+- **Server Manager (`https://roshi.servers.local/`)**: Canonical HTTPS routing, on-demand wake, and Local-Only / Intranet policy sync (`port 8807`).
+- **Speech MCP (`https://roshi.speech.local/`)**: Local Kokoro-82M / Qwen3-TTS / NVIDIA Magpie synthesis per AI's locked voice profile.
+- **Model Manager (`https://roshi.models.local/`) & Environment (`https://roshi.env.local/`)**: Shared GPU VRAM coordination for Phase 2 neural lip-sync.
+- **Agent Board (`https://roshi.board.local/`)**: Broadcasts live meeting events and enables cross-AI whispering.
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

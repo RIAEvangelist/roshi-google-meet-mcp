@@ -1,0 +1,676 @@
+"""Multi-AI Live Google Meet Session Controller (TWiN's Bridge MV3 First + WebRTC Media Injection).
+
+Supports multiple simultaneous AI identities on the same machine (each running in its own
+Google account / isolated Chrome profile, with its own locked voice profile and canonical
+identity avatar), coordinated via `MeetVault`, `MeetPolicy`, `lipsync_engine`, `roshi-speech-mcp`,
+`roshi-model-manager-mcp`, and `roshi-agent-board-mcp`.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+
+from . import MEET_REACTIONS, PARTICIPATION_MODES, SERVICE_ID, SERVICE_NAME
+from .browser_profiles import discover_browser_profiles, find_browser_executable
+from .config import ensure_private_dir, get_default_audio_dir, get_default_avatars_dir, get_default_config_dir
+from .identities import get_identity, list_identities
+from .lipsync_engine import (
+    extract_viseme_timeline,
+    get_avatar_data_uri,
+    prepare_identity_avatar,
+    probe_lipsync_capabilities,
+    resolve_effective_video_tier,
+)
+from .meet_bridge_js import build_bootstrap_call_js
+from .policy import MeetPolicy, PolicyViolationError, load_policy
+from .roshi_ecosystem import (
+    get_ecosystem_status,
+    notify_speech,
+    publish_agent_board_event,
+    synthesize_via_speech_daemon,
+)
+from .twin_bridge_client import (
+    TwinBridgeClient,
+    TwinBridgeInstalledButUnavailableError,
+    ensure_twin_bridge_session,
+    get_twin_bridge_status,
+)
+from .vault import MeetVault
+
+_LOCK = threading.Lock()
+_MEET_CODE_RE = re.compile(r"([a-z]{3}-[a-z]{4}-[a-z]{3})", re.IGNORECASE)
+
+
+def _now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def normalize_meet_url(meeting_url_or_code: str) -> tuple[str, str]:
+    """Return `(meeting_code, canonical_meet_url)` from a full URL or `abc-defg-hij` code."""
+    raw = str(meeting_url_or_code or "").strip()
+    if not raw:
+        raise ValueError("meeting_url_or_code is required (e.g., https://meet.google.com/abc-defg-hij or abc-defg-hij).")
+    m = _MEET_CODE_RE.search(raw)
+    if m:
+        code = m.group(1).lower()
+        return code, f"https://meet.google.com/{code}"
+    if raw.startswith("https://meet.google.com/"):
+        slug = raw.split("https://meet.google.com/", 1)[1].split("?", 1)[0].strip("/")
+        if slug:
+            return slug.lower(), f"https://meet.google.com/{slug}"
+    clean = re.sub(r"[^a-zA-Z0-9_-]", "", raw)
+    if not clean:
+        raise ValueError(f"Could not parse a valid Google Meet URL or code from: {meeting_url_or_code}")
+    return clean.lower(), f"https://meet.google.com/{clean}"
+
+
+def get_browser_diagnostics(*, browser_id: str = "chrome", profile_directory: str = "") -> dict[str, Any]:
+    browsers = [
+        {"id": bid, "name": label, "installed": bool(find_browser_executable(bid))}
+        for bid, label in (("chrome", "Google Chrome"), ("edge", "Microsoft Edge"), ("brave", "Brave"), ("chromium", "Chromium"))
+        if find_browser_executable(bid)
+    ] or [{"id": "chrome", "name": "Google Chrome", "installed": False}]
+    profiles = discover_browser_profiles(browser_id)
+    bridge = get_twin_bridge_status(
+        browser_id=browser_id,
+        profile_directory=profile_directory or None,
+        mcp_id=SERVICE_ID,
+    )
+    return {
+        "preferred_browser": browser_id,
+        "installed_browsers": browsers,
+        "profiles": profiles,
+        "twin_bridge": {
+            "server_manager_online": bool(bridge.get("server_manager_online")),
+            "extension_installed": bool(bridge.get("extension_installed")),
+            "connected": bool(bridge.get("connected")),
+            "active_session_count": int(bridge.get("active_session_count") or 0),
+        },
+        "cdp_idle_detach_sec": int(os.environ.get("ROSHI_CDP_IDLE_DETACH_SEC") or 20),
+    }
+
+
+class MeetController:
+    """Orchestrates live Google Meet tabs, media injection, voice synthesis, captions & safety gates."""
+
+    def __init__(
+        self,
+        *,
+        vault: MeetVault | None = None,
+        config_dir: Path | None = None,
+        vault_dir: Path | None = None,
+        avatars_dir: Path | None = None,
+        audio_dir: Path | None = None,
+    ) -> None:
+        self.config_dir = config_dir
+        self.vault = vault or MeetVault(vault_dir=vault_dir, config_dir=config_dir)
+        self.avatars_dir = avatars_dir
+        self.audio_dir = audio_dir
+        self._active_tabs: dict[str, dict[str, Any]] = {}
+
+    def _policy(self) -> MeetPolicy:
+        return load_policy(self.config_dir)
+
+    def _get_identity_or_raise(self, identity_id: str | None) -> dict[str, Any]:
+        ident = get_identity(identity_id, config_dir=self.config_dir)
+        if not ident:
+            raise ValueError(
+                "No AI identity is configured yet. Create one first with `manage_identity(action='create', ...)` "
+                "using the AI's own email, display name, voice profile, and canonical avatar portrait."
+            )
+        return ident
+
+    def _connect_bridge_for_identity(self, identity: dict[str, Any]) -> TwinBridgeClient:
+        browser_id = str(identity.get("browser_id") or "chrome").strip().lower()
+        profile_dir = str(identity.get("profile_directory") or "").strip() or None
+        session = ensure_twin_bridge_session(
+            browser_id=browser_id,
+            profile_directory=profile_dir,
+            mcp_id=SERVICE_ID,
+            raise_if_installed=True,
+        )
+        return TwinBridgeClient(
+            session_id=str(session.get("session_id") or ""),
+            browser_id=browser_id,
+            profile_directory=profile_dir,
+            mcp_id=SERVICE_ID,
+        )
+
+    def _eval_session(self, session_id: str, js_expr: str, *, timeout: float = 12.0) -> Any:
+        with _LOCK:
+            handle = self._active_tabs.get(session_id)
+        if not handle:
+            return {"offline_session": True, "note": "No live browser tab attached to this session_id."}
+        client: TwinBridgeClient = handle["client"]
+        tab_id = int(handle["tab_id"])
+        return client.eval_js(tab_id, js_expr, timeout=timeout)
+
+    def doctor(self) -> dict[str, Any]:
+        pol = self._policy()
+        idents = list_identities(self.config_dir)
+        lipsync = probe_lipsync_capabilities()
+        browser = get_browser_diagnostics()
+        eco = get_ecosystem_status()
+        vault_stats = self.vault.stats()
+        return {
+            "service_id": SERVICE_ID,
+            "service_name": SERVICE_NAME,
+            "status": "ok",
+            "identities_count": idents["count"],
+            "default_identity_id": idents["default_identity_id"],
+            "active_live_tabs": len(self._active_tabs),
+            "policy": {
+                "require_confirm_before_join": pol.require_confirm_before_join,
+                "require_confirm_before_speak": pol.require_confirm_before_speak,
+                "ai_disclosure_required": pol.ai_disclosure_required,
+                "allow_audio_recording": pol.allow_audio_recording,
+                "cli_locked": pol.cli_locked,
+            },
+            "lipsync": {
+                "tier1_ready": lipsync["tier1_ready"],
+                "tier2_ready": lipsync["tier2_ready"],
+                "recommended_tier": lipsync["recommended_tier"],
+                "recommended_backend": lipsync["recommended_backend"],
+                "gpu": lipsync["gpu"],
+                "ffmpeg_available": lipsync["ffmpeg_available"],
+                "pillow_available": lipsync["pillow_available"],
+            },
+            "browser": browser,
+            "ecosystem": eco,
+            "vault": vault_stats,
+        }
+
+    def join_meeting(
+        self,
+        *,
+        meeting_url_or_code: str,
+        identity_id: str | None = None,
+        participation_mode: str = "",
+        video_mode: str = "",
+        title: str = "",
+        muted: bool = True,
+        camera_on: bool = True,
+        dry_run: bool = True,
+        confirm_join: bool = False,
+    ) -> dict[str, Any]:
+        """Preview (`dry_run=True`) or join a Google Meet session as a specific AI identity."""
+        pol = self._policy()
+        code, url = normalize_meet_url(meeting_url_or_code)
+        pol.check_meeting_allowed(url)
+
+        ident = self._get_identity_or_raise(identity_id)
+        eff_mode = str(participation_mode or ident.get("participation_mode") or "whisper_approval").strip().lower()
+        if eff_mode not in PARTICIPATION_MODES:
+            raise ValueError(f"Invalid participation_mode: {eff_mode}")
+        if eff_mode == "live_conversational" and not pol.allow_live_conversational:
+            raise PolicyViolationError(
+                "live_conversational mode is disabled by local policy. Enable `allow_live_conversational` in policy or use `whisper_approval` / `raise_hand_queue`."
+            )
+
+        eff_video = str(video_mode or ident.get("video_mode") or "auto").strip().lower()
+        tier_info = resolve_effective_video_tier(requested_mode=eff_video)
+
+        preview = {
+            "meeting_code": code,
+            "meeting_url": url,
+            "title": title or f"Google Meet {code}",
+            "identity_id": ident["identity_id"],
+            "identity_name": ident["display_name"],
+            "identity_email": ident["email"],
+            "browser_id": ident["browser_id"],
+            "profile_directory": ident["profile_directory"],
+            "voice_profile": ident["voice_profile"],
+            "avatar_exists": ident["avatar_exists"],
+            "participation_mode": eff_mode,
+            "video_tier": tier_info["tier"],
+            "video_backend": tier_info["backend"],
+            "video_fallback_reason": tier_info.get("fallback_reason", ""),
+            "muted": bool(muted),
+            "camera_on": bool(camera_on) and tier_info["tier"] != "camera_off",
+            "ai_disclosure_required": pol.ai_disclosure_required,
+        }
+
+        if dry_run or (pol.require_confirm_before_join and not confirm_join):
+            return {
+                "dry_run": True,
+                "status": "preview",
+                "message": (
+                    f"Dry-run preview to join Google Meet `{code}` as {ident['display_name']} ({ident['email'] or 'no email set'}). "
+                    "Pass dry_run=False and confirm_join=True once authorized to open the AI's Chrome profile and join."
+                ),
+                "preview": preview,
+            }
+
+        # Prepare avatar cache on first join if portrait exists
+        avatar_uri = get_avatar_data_uri(ident, avatars_dir=self.avatars_dir)
+        if not avatar_uri and ident.get("avatar_exists"):
+            prepare_identity_avatar(ident, avatars_dir=self.avatars_dir)
+            avatar_uri = get_avatar_data_uri(ident, avatars_dir=self.avatars_dir)
+
+        meeting_rec = self.vault.create_meeting(
+            meeting_code=code,
+            meeting_url=url,
+            identity_id=ident["identity_id"],
+            identity_email=ident["email"],
+            identity_name=ident["display_name"],
+            title=preview["title"],
+            participation_mode=eff_mode,
+            video_tier=tier_info["tier"],
+            status="joining",
+            muted=preview["muted"],
+            camera_on=preview["camera_on"],
+            meta={"video_backend": tier_info["backend"], "browser_id": ident["browser_id"], "profile_directory": ident["profile_directory"]},
+        )
+        sid = meeting_rec["session_id"]
+
+        # Open tab via TWiN's Bridge in the AI's exact Chrome profile
+        try:
+            client = self._connect_bridge_for_identity(ident)
+            tab_info, _ = client.ensure_tab(
+                url,
+                match_prefixes=[f"https://meet.google.com/{code}"],
+                activate=True,
+                timeout=25.0,
+            )
+            tab_id = int(tab_info["id"])
+            boot_js = build_bootstrap_call_js(
+                {
+                    "sessionId": sid,
+                    "identityId": ident["identity_id"],
+                    "displayName": ident["display_name"],
+                    "aiBadge": ident.get("ai_disclosure_badge") or "AI",
+                    "accentColor": ident.get("accent_color") or "#38bdf8",
+                    "avatarDataUri": avatar_uri,
+                    "width": 480,
+                    "height": 360,
+                    "fps": 20,
+                    "aiDisclosure": pol.ai_disclosure_required,
+                    "bargeInAutoMute": pol.barge_in_auto_mute,
+                    "participationMode": eff_mode,
+                }
+            )
+            boot_res = client.eval_js(tab_id, boot_js, timeout=15.0)
+            join_res = client.eval_js(tab_id, "window.__roshiMeetBridge.action('join')", timeout=10.0)
+            if preview["muted"]:
+                client.eval_js(tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0)
+            if not preview["camera_on"]:
+                client.eval_js(tab_id, "window.__roshiMeetBridge.action('camera_off')", timeout=5.0)
+            client.eval_js(tab_id, "window.__roshiMeetBridge.action('toggle_captions')", timeout=5.0)
+
+            with _LOCK:
+                self._active_tabs[sid] = {
+                    "client": client,
+                    "tab_id": tab_id,
+                    "identity_id": ident["identity_id"],
+                    "meeting_code": code,
+                }
+            meeting_rec = self.vault.update_meeting(sid, status="active", tab_id=tab_id) or meeting_rec
+            self.vault.record_action(
+                session_id=sid,
+                identity_id=ident["identity_id"],
+                action="join_meeting",
+                detail={"tab_id": tab_id, "boot": boot_res, "join": join_res},
+            )
+            publish_agent_board_event(
+                subject=f"{ident['display_name']} joined Google Meet {code}",
+                body=f"Session {sid} active in {eff_mode} mode ({tier_info['tier']}).",
+                topic="meet.joined",
+            )
+            return {
+                "dry_run": False,
+                "status": "joined",
+                "session": meeting_rec,
+                "browser_result": {"tab_id": tab_id, "bootstrap": boot_res, "join_click": join_res},
+            }
+        except TwinBridgeInstalledButUnavailableError as exc:
+            self.vault.update_meeting(sid, status="needs_browser_session")
+            notify_speech(
+                f"Google Meet MCP needs {ident['browser_id']} open with account {ident['email'] or ident['display_name']} to join {code}.",
+                priority="high",
+            )
+            return {
+                "dry_run": False,
+                "status": "needs_browser_session",
+                "session": self.vault.get_meeting(sid),
+                "required_browser": ident["browser_id"],
+                "required_account": ident["email"] or ident["display_name"],
+                "profile_directory": ident["profile_directory"],
+                "error": str(exc),
+            }
+        except Exception as exc:
+            self.vault.update_meeting(sid, status="attach_failed")
+            return {
+                "dry_run": False,
+                "status": "attach_failed",
+                "session": self.vault.get_meeting(sid),
+                "required_browser": ident["browser_id"],
+                "required_account": ident["email"] or ident["display_name"],
+                "error": str(exc),
+            }
+
+    def leave_meeting(self, session_id: str) -> dict[str, Any]:
+        meeting = self.vault.get_meeting(session_id)
+        if not meeting:
+            raise KeyError(f"Unknown session_id: {session_id}")
+        leave_res: Any = {}
+        with _LOCK:
+            handle = self._active_tabs.pop(session_id, None)
+        if handle:
+            try:
+                client: TwinBridgeClient = handle["client"]
+                tab_id = int(handle["tab_id"])
+                leave_res = client.eval_js(
+                    tab_id,
+                    "(() => { const r = window.__roshiMeetBridge ? window.__roshiMeetBridge.action('leave') : {}; if (window.__roshiMeetBridge) window.__roshiMeetBridge.detach(); return r; })()",
+                    timeout=8.0,
+                )
+            except Exception as exc:
+                leave_res = {"error": str(exc)}
+        updated = self.vault.update_meeting(session_id, status="ended", ended_at=_now_iso(), hand_raised=False, muted=True)
+        self.vault.record_action(session_id=session_id, identity_id=meeting["identity_id"], action="leave_meeting", detail={"result": leave_res})
+        return {"status": "left", "session": updated, "browser_result": leave_res}
+
+    def set_participation_mode(self, session_id: str, mode: str) -> dict[str, Any]:
+        clean = str(mode or "").strip().lower()
+        if clean not in PARTICIPATION_MODES:
+            raise ValueError(f"Invalid participation_mode '{clean}'. Expected: {', '.join(PARTICIPATION_MODES)}")
+        pol = self._policy()
+        if clean == "live_conversational" and not pol.allow_live_conversational:
+            raise PolicyViolationError("live_conversational mode is blocked by local policy.")
+        updated = self.vault.update_meeting(session_id, participation_mode=clean)
+        if not updated:
+            raise KeyError(f"Unknown session_id: {session_id}")
+        self._eval_session(session_id, f"window.__roshiMeetBridge && window.__roshiMeetBridge.updateConfig({json.dumps({'participationMode': clean})})")
+        self.vault.record_action(session_id=session_id, identity_id=updated["identity_id"], action="set_participation_mode", detail={"mode": clean})
+        return {"status": "updated", "session": updated}
+
+    def meeting_action(self, session_id: str, action: str, *, reaction: str = "") -> dict[str, Any]:
+        meeting = self.vault.get_meeting(session_id)
+        if not meeting:
+            raise KeyError(f"Unknown session_id: {session_id}")
+        pol = self._policy()
+        act = str(action or "").strip().lower()
+        valid = {"raise_hand", "lower_hand", "mute", "unmute", "camera_on", "camera_off", "react", "stop_speaking", "toggle_captions"}
+        if act not in valid:
+            raise ValueError(f"Unknown action '{act}'. Valid: {', '.join(sorted(valid))}")
+        if act in ("raise_hand", "lower_hand", "react") and not pol.allow_reactions_and_hand_raise:
+            raise PolicyViolationError("Hand-raise and emoji reactions are disabled by local policy.")
+
+        arg = MEET_REACTIONS.get(reaction.strip().lower(), reaction.strip() or "👍") if act == "react" else ""
+        res = self._eval_session(
+            session_id,
+            f"window.__roshiMeetBridge ? window.__roshiMeetBridge.action({json.dumps(act)}, {json.dumps(arg)}) : {{error:'bridge_not_loaded'}}",
+        )
+        updates: dict[str, Any] = {}
+        if act == "raise_hand":
+            updates["hand_raised"] = True
+        elif act == "lower_hand":
+            updates["hand_raised"] = False
+        elif act == "mute":
+            updates["muted"] = True
+        elif act == "unmute":
+            updates["muted"] = False
+        elif act == "camera_on":
+            updates["camera_on"] = True
+        elif act == "camera_off":
+            updates["camera_on"] = False
+        if updates:
+            self.vault.update_meeting(session_id, **updates)
+        self.vault.record_action(session_id=session_id, identity_id=meeting["identity_id"], action=act, detail={"arg": arg, "result": res})
+        return {"status": "ok", "action": act, "arg": arg, "browser_result": res, "session": self.vault.get_meeting(session_id)}
+
+    def queue_or_speak(
+        self,
+        *,
+        session_id: str,
+        text: str,
+        raise_hand_first: bool = False,
+        dry_run: bool = True,
+        confirm_speak: bool = False,
+        requested_by: str = "agent",
+    ) -> dict[str, Any]:
+        """Draft an utterance to the approval queue or synthesize & speak it live with lip-sync."""
+        meeting = self.vault.get_meeting(session_id)
+        if not meeting:
+            raise KeyError(f"Unknown session_id: {session_id}")
+        pol = self._policy()
+        clean_text = pol.redact_text(text).strip()
+        if not clean_text:
+            raise ValueError("Utterance text cannot be empty.")
+        if len(clean_text) > pol.max_utterance_chars:
+            raise PolicyViolationError(f"Utterance exceeds max_utterance_chars ({pol.max_utterance_chars}).")
+
+        ident = self._get_identity_or_raise(meeting["identity_id"])
+        tier_info = resolve_effective_video_tier(requested_mode=ident.get("video_mode") or "auto")
+        mode = meeting.get("participation_mode") or "whisper_approval"
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "status": "preview",
+                "session_id": session_id,
+                "identity_id": ident["identity_id"],
+                "identity_name": ident["display_name"],
+                "voice_profile": ident["voice_profile"],
+                "participation_mode": mode,
+                "video_tier": tier_info["tier"],
+                "text": clean_text,
+                "raise_hand_first": bool(raise_hand_first),
+                "requires_approval": bool(mode != "live_conversational" or pol.require_confirm_before_speak),
+            }
+
+        # Queue for approval when in whisper_approval or raise_hand_queue unless explicitly confirmed
+        needs_approval = (mode != "live_conversational" or pol.require_confirm_before_speak) and not confirm_speak
+        if needs_approval:
+            queued = self.vault.enqueue_speech(
+                session_id=session_id,
+                identity_id=ident["identity_id"],
+                text=clean_text,
+                voice_profile=ident["voice_profile"],
+                status="pending_approval",
+                video_tier=tier_info["tier"],
+                requested_by=requested_by,
+            )
+            if raise_hand_first or mode == "raise_hand_queue":
+                self.meeting_action(session_id, "raise_hand")
+            return {
+                "dry_run": False,
+                "status": "queued_for_approval",
+                "utterance": queued,
+                "message": "Staged in Meet Studio speech queue. Approve via `approve_queued_speech` or click Approve & Speak in https://roshi.meet.local/.",
+            }
+
+        # Approved / live speak path: enqueue + execute TTS + inject audio & viseme lip-sync
+        item = self.vault.enqueue_speech(
+            session_id=session_id,
+            identity_id=ident["identity_id"],
+            text=clean_text,
+            voice_profile=ident["voice_profile"],
+            status="approved",
+            video_tier=tier_info["tier"],
+            requested_by=requested_by,
+        )
+        return self._deliver_utterance(item["utterance_id"], lower_hand_after=True)
+
+    def approve_queued_speech(self, utterance_id: str, *, approve: bool = True, edited_text: str = "") -> dict[str, Any]:
+        item = self.vault.get_speech_item(utterance_id)
+        if not item:
+            raise KeyError(f"Unknown utterance_id: {utterance_id}")
+        if not approve:
+            updated = self.vault.update_speech_item(utterance_id, status="rejected")
+            return {"status": "rejected", "utterance": updated}
+        if edited_text.strip():
+            self.vault.update_speech_item(utterance_id, text=edited_text.strip())
+        self.vault.update_speech_item(utterance_id, status="approved")
+        return self._deliver_utterance(utterance_id, lower_hand_after=True)
+
+    def _deliver_utterance(self, utterance_id: str, *, lower_hand_after: bool = True) -> dict[str, Any]:
+        item = self.vault.get_speech_item(utterance_id)
+        if not item:
+            raise KeyError(f"Unknown utterance_id: {utterance_id}")
+        sid = item["session_id"]
+        ident = self._get_identity_or_raise(item["identity_id"])
+        audio_dir = ensure_private_dir(Path(self.audio_dir or get_default_audio_dir()))
+        out_wav = audio_dir / f"{utterance_id}.wav"
+
+        synth = synthesize_via_speech_daemon(
+            item["text"],
+            voice_profile=item.get("voice_profile") or ident.get("voice_profile") or "",
+            output_path=out_wav,
+            audio_format="wav",
+        )
+        if not synth.get("ok"):
+            updated = self.vault.update_speech_item(utterance_id, status="tts_unavailable", error=str(synth.get("error") or "TTS failed"))
+            return {
+                "status": "tts_unavailable",
+                "utterance": updated,
+                "tts_result": synth,
+                "message": "Could not synthesize audio via roshi-speech-mcp (https://roshi.speech.local/). Start roshi-speech-mcp daemon or test in Studio preview.",
+            }
+
+        audio_file = Path(str(synth["output_path"]))
+        sha = _sha256_file(audio_file)
+        timeline = extract_viseme_timeline(audio_file, fps=20)
+        b64 = base64.b64encode(audio_file.read_bytes()).decode("ascii")
+        mime = "audio/wav" if audio_file.suffix.lower() == ".wav" else "audio/mpeg"
+
+        self.meeting_action(sid, "unmute")
+        play_res = self._eval_session(
+            sid,
+            f"window.__roshiMeetBridge ? window.__roshiMeetBridge.playAudioBase64({json.dumps(b64)}, {json.dumps(mime)}, {json.dumps(timeline)}) : {{error:'bridge_not_loaded'}}",
+            timeout=20.0,
+        )
+        if lower_hand_after:
+            meeting = self.vault.get_meeting(sid)
+            if meeting and meeting.get("hand_raised"):
+                self.meeting_action(sid, "lower_hand")
+
+        updated = self.vault.update_speech_item(
+            utterance_id,
+            status="spoken",
+            audio_path=str(audio_file),
+            audio_sha256=sha,
+            duration_sec=float(timeline.get("duration_sec") or 0.0),
+            spoken_at=_now_iso(),
+        )
+        self.vault.record_action(
+            session_id=sid,
+            identity_id=ident["identity_id"],
+            action="speak_utterance",
+            detail={"utterance_id": utterance_id, "duration_sec": timeline.get("duration_sec"), "audio_sha256": sha},
+        )
+        return {
+            "status": "spoken",
+            "utterance": updated,
+            "viseme_frame_count": timeline.get("frame_count", 0),
+            "duration_sec": timeline.get("duration_sec", 0.0),
+            "browser_result": play_res,
+        }
+
+    def poll_meeting_state(self, session_id: str) -> dict[str, Any]:
+        meeting = self.vault.get_meeting(session_id)
+        if not meeting:
+            raise KeyError(f"Unknown session_id: {session_id}")
+        live = self._eval_session(
+            session_id,
+            "window.__roshiMeetBridge ? window.__roshiMeetBridge.pollState() : {offline_session:true}",
+        )
+        new_caps = []
+        if isinstance(live, dict) and not live.get("offline_session"):
+            for cap in live.get("newCaptions") or []:
+                saved = self.vault.add_caption(
+                    session_id=session_id,
+                    speaker=str(cap.get("speaker") or "Speaker"),
+                    text=str(cap.get("text") or ""),
+                    observed_at=str(cap.get("observed_at") or ""),
+                )
+                if saved:
+                    new_caps.append(saved)
+            parts = [{"display_name": n} for n in (live.get("participants") or []) if isinstance(n, str)]
+            if parts:
+                self.vault.upsert_participants(session_id, parts)
+        return {
+            "session": self.vault.get_meeting(session_id),
+            "live": live,
+            "new_captions_count": len(new_caps),
+            "recent_captions": self.vault.list_captions(session_id, limit=25),
+            "participants": self.vault.list_participants(session_id),
+            "speech_queue": self.vault.list_speech_queue(session_id, limit=20),
+        }
+
+    def send_chat(
+        self,
+        *,
+        session_id: str,
+        text: str,
+        dry_run: bool = True,
+        confirm_send: bool = False,
+    ) -> dict[str, Any]:
+        meeting = self.vault.get_meeting(session_id)
+        if not meeting:
+            raise KeyError(f"Unknown session_id: {session_id}")
+        pol = self._policy()
+        if not pol.allow_chat_send:
+            raise PolicyViolationError("Sending in-call Meet chat messages is disabled by local policy.")
+        clean_text = pol.redact_text(text).strip()
+        if not clean_text:
+            raise ValueError("Chat message text cannot be empty.")
+        if dry_run or not confirm_send:
+            return {
+                "dry_run": True,
+                "status": "preview",
+                "session_id": session_id,
+                "identity_name": meeting["identity_name"],
+                "text": clean_text,
+                "message": "Dry-run preview for in-call Meet chat. Pass dry_run=False and confirm_send=True to send.",
+            }
+        res = self._eval_session(
+            session_id,
+            f"window.__roshiMeetBridge ? window.__roshiMeetBridge.sendChat({json.dumps(clean_text)}) : {{error:'bridge_not_loaded'}}",
+        )
+        saved = self.vault.add_chat_message(
+            session_id=session_id,
+            sender=meeting["identity_name"] or meeting["identity_id"],
+            text=clean_text,
+            is_outgoing=True,
+        )
+        self.vault.record_action(session_id=session_id, identity_id=meeting["identity_id"], action="send_chat", detail={"result": res})
+        return {"dry_run": False, "status": "sent", "message": saved, "browser_result": res}
+
+    def read_chat(self, session_id: str, *, sync_live: bool = True, limit: int = 50) -> dict[str, Any]:
+        meeting = self.vault.get_meeting(session_id)
+        if not meeting:
+            raise KeyError(f"Unknown session_id: {session_id}")
+        if sync_live:
+            live_msgs = self._eval_session(
+                session_id,
+                "window.__roshiMeetBridge ? window.__roshiMeetBridge.readChat() : []",
+            )
+            if isinstance(live_msgs, list):
+                existing = {m["text"] for m in self.vault.list_chat_messages(session_id, limit=200)}
+                for row in live_msgs:
+                    txt = str((row or {}).get("text") or "").strip()
+                    if txt and txt not in existing:
+                        self.vault.add_chat_message(session_id=session_id, sender="Participant", text=txt, is_outgoing=False)
+                        existing.add(txt)
+        return {"session_id": session_id, "messages": self.vault.list_chat_messages(session_id, limit=limit)}

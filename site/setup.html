@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Install & Setup — Roshi's Google Meet MCP</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<nav class="nav"><div class="nav-inner">
+  <a class="nav-brand" href="index.html"><img src="logo.png" alt="Roshi Meet" />Roshi's Google Meet MCP</a>
+  <div class="nav-links">
+    <a href="index.html">Overview</a>
+    <a href="identities.html">AI Identities</a>
+    <a href="lipsync.html">Phase 1 & 2 Lip-Sync</a>
+    <a href="tools.html">Tools & CLI</a>
+    <a class="active" href="setup.html">Install & Setup</a>
+    <a href="https://github.com/RIAEvangelist/roshi-google-meet-mcp">GitHub ↗</a>
+  </div>
+</div></nav>
+<main class="wrap">
+  <h1>Install & Multi-AI Host Setup</h1>
+  <p class="lead">Runs locally on Windows, macOS, and Linux across Hermes, OpenClaw, Antigravity, Codex, Claude Code, VS Code, and CLI.</p>
+  <h2>1. Clone & Bootstrap</h2>
+  <pre>git clone https://github.com/RIAEvangelist/roshi-google-meet-mcp.git
+cd roshi-google-meet-mcp
+python bootstrap_mcp.py</pre>
+  <h2>2. Register Your AI Identity & Start Studio</h2>
+  <pre>roshi-meet-cli identity upsert --id assistant --name "Assistant (AI)" --email "assistant@example.com" --voice "assistant-voice" --avatar "/path/to/portrait.png" --default
+roshi-meet-cli identity prepare-avatar --id assistant
+roshi-meet-cli hosting start</pre>
+  <h2>3. Lock Privacy & Etiquette Policy (CLI-Only)</h2>
+  <pre>roshi-meet-cli policy show
+roshi-meet-cli policy lock</pre>
+  <p>Canonical Studio URL: <code>https://roshi.meet.local/</code> (Local-Only by default; opt-in Intranet QR sharing via <code>roshi-meet-cli hosting enable-intranet</code>).</p>
+</main>
+<footer class="footer">Roshi's Google Meet MCP · <a href="https://github.com/RIAEvangelist/roshi-google-meet-mcp">GitHub</a> · 100% Local-First</footer>
+</body>
+</html>

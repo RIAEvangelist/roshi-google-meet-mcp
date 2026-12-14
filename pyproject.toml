@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "roshi-google-meet-mcp"
+version = "0.1.0"
+description = "Roshi's Google Meet MCP — 100% local multi-AI Google Meet presence with per-AI email/profile/avatar identity, WebRTC mic & camera injection, live captions, raise hand, reactions, chat, and Phase 1 + Phase 2 real-time local lip-sync studio."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    { name = "RIAEvangelist (Roshi)", email = "flashevangelist@gmail.com" },
+]
+keywords = [
+    "google-meet",
+    "meet",
+    "webrtc",
+    "lipsync",
+    "avatar",
+    "talking-head",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "hermes",
+    "antigravity",
+    "claude",
+    "codex",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications :: Conferencing",
+]
+dependencies = [
+    "mcp>=1.6.0",
+    "httpx>=0.27.0",
+    "Pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.urls]
+Homepage = "https://riaevangelist.github.io/roshi-google-meet-mcp/"
+Documentation = "https://riaevangelist.github.io/roshi-google-meet-mcp/"
+Repository = "https://github.com/RIAEvangelist/roshi-google-meet-mcp"
+Issues = "https://github.com/RIAEvangelist/roshi-google-meet-mcp/issues"
+
+[project.scripts]
+roshi-meet-server = "google_meet_mcp.server:main"
+roshi-meet-cli = "google_meet_mcp.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["google_meet_mcp*"]

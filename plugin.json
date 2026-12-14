@@ -1,0 +1,25 @@
+{
+  "name": "roshi-google-meet-mcp",
+  "displayName": "Roshi's Google Meet MCP",
+  "version": "0.1.0",
+  "description": "100% local multi-AI Google Meet MCP — per-AI Google email/Chrome profile/canonical identity avatar, WebRTC mic & camera injection, raise hand, reactions, live captions, in-call chat, SHA-256 FTS5 vault, and Phase 1 + Phase 2 real-time local lip-sync studio.",
+  "author": {
+    "name": "RIAEvangelist (Roshi)",
+    "url": "https://github.com/RIAEvangelist"
+  },
+  "homepage": "https://riaevangelist.github.io/roshi-google-meet-mcp/",
+  "repository": "https://github.com/RIAEvangelist/roshi-google-meet-mcp",
+  "logo": "assets/logo.png",
+  "daemon": {
+    "port": 8807,
+    "hostname": "roshi.meet.local",
+    "health_path": "/api/v1/health",
+    "args": ["-m", "google_meet_mcp.cli", "hosting", "start"]
+  },
+  "suggestedPrompts": [
+    "Set up an AI identity in Roshi's Google Meet MCP with its own email, Chrome profile, voice profile, and canonical identity portrait",
+    "Check GPU VRAM and Phase 1 / Phase 2 local lip-sync readiness for Google Meet",
+    "Preview joining a Google Meet call in whisper-approval mode and test raise hand and lip-sync in Studio",
+    "Open Roshi's Google Meet Studio at https://roshi.meet.local/ and search vaulted meeting captions"
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "roshi-google-meet-mcp",
+  "version": "0.1.0",
+  "description": "100% local multi-AI Google Meet presence, WebRTC voice & lip-sync avatar studio.",
+  "author": { "name": "RIAEvangelist (Roshi)", "email": "flashevangelist@gmail.com" },
+  "homepage": "https://riaevangelist.github.io/roshi-google-meet-mcp/",
+  "repository": "https://github.com/RIAEvangelist/roshi-google-meet-mcp",
+  "license": "MIT"
+}

@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Multi-AI Identities — Roshi's Google Meet MCP</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<nav class="nav"><div class="nav-inner">
+  <a class="nav-brand" href="index.html"><img src="logo.png" alt="Roshi Meet" />Roshi's Google Meet MCP</a>
+  <div class="nav-links">
+    <a href="index.html">Overview</a>
+    <a class="active" href="identities.html">AI Identities</a>
+    <a href="lipsync.html">Phase 1 & 2 Lip-Sync</a>
+    <a href="tools.html">Tools & CLI</a>
+    <a href="setup.html">Install & Setup</a>
+    <a href="https://github.com/RIAEvangelist/roshi-google-meet-mcp">GitHub ↗</a>
+  </div>
+</div></nav>
+<main class="wrap">
+  <h1>Multi-AI Identities & Etiquette</h1>
+  <p class="lead">Zero hardcoded personas in code. Every AI registers its own local identity profile so humans and peer AIs always know exactly who is speaking.</p>
+  <div class="grid">
+    <div class="card"><h3>Own Email & Chrome Profile</h3><p>Matches each AI's email to its isolated Chrome <code>--profile-directory</code> via TWiN's Bridge MV3 so Google Meet shows that AI's real account and roster name.</p></div>
+    <div class="card"><h3>Own Locked Voice</h3><p>Binds each identity to a dedicated <code>roshi-speech-mcp</code> voice profile (Kokoro-82M, Qwen3-TTS, or NVIDIA Magpie) for consistent speech.</p></div>
+    <div class="card"><h3>Own Canonical Avatar</h3><p>Normalizes each AI's portrait once into <code>480×360</code> &amp; <code>384×384</code> local caches with SHA-256 fingerprints and accent-color speaking aura.</p></div>
+  </div>
+  <h2>Three Speaking Etiquette Modes</h2>
+  <table>
+    <tr><th>Mode</th><th>Behavior</th></tr>
+    <tr><td><code>whisper_approval</code> (Default)</td><td>AI listens to live captions and drafts utterances into the Studio queue; speaks aloud only after human approval.</td></tr>
+    <tr><td><code>raise_hand_queue</code></td><td>AI raises its hand in Google Meet and stages the utterance until called on or approved.</td></tr>
+    <tr><td><code>live_conversational</code> (Opt-In)</td><td>Automatic turn-taking with instant <strong>barge-in auto-mute</strong> if a human begins talking.</td></tr>
+  </table>
+</main>
+<footer class="footer">Roshi's Google Meet MCP · <a href="https://github.com/RIAEvangelist/roshi-google-meet-mcp">GitHub</a> · 100% Local-First</footer>
+</body>
+</html>

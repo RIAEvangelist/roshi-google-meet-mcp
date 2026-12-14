@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Phase 1 & Phase 2 Lip-Sync — Roshi's Google Meet MCP</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<nav class="nav"><div class="nav-inner">
+  <a class="nav-brand" href="index.html"><img src="logo.png" alt="Roshi Meet" />Roshi's Google Meet MCP</a>
+  <div class="nav-links">
+    <a href="index.html">Overview</a>
+    <a href="identities.html">AI Identities</a>
+    <a class="active" href="lipsync.html">Phase 1 & 2 Lip-Sync</a>
+    <a href="tools.html">Tools & CLI</a>
+    <a href="setup.html">Install & Setup</a>
+    <a href="https://github.com/RIAEvangelist/roshi-google-meet-mcp">GitHub ↗</a>
+  </div>
+</div></nav>
+<main class="wrap">
+  <h1>Phase 1 & Phase 2 Local Real-Time Lip-Sync</h1>
+  <p class="lead">Zero-driver WebRTC camera injection via <code>canvas.captureStream(20)</code> with VRAM-aware automatic fallback coordinated with <code>roshi-model-manager-mcp</code>.</p>
+  <table>
+    <tr><th>Tier</th><th>Engine</th><th>Resolution / FPS</th><th>VRAM</th><th>Latency</th></tr>
+    <tr><td><strong>Tier 1 (Phase 1)</strong></td><td>Portrait Viseme Rig (pure-stdlib WAV/ffmpeg viseme timeline + Canvas2D blink, sway, aura &amp; hand badge)</td><td>480×360 @ 20–30 fps</td><td><strong>0 MB</strong></td><td>&lt; 20 ms</td></tr>
+    <tr><td><strong>Tier 2 (Phase 2)</strong></td><td>Zero-Shot Local Neural Lip-Sync (MuseTalk 1.5, FasterLivePortrait + JoyVASA, Ditto-TalkingHead, Wav2Lip-ONNX)</td><td>384×384 – 512×512 @ 15–30 fps</td><td><strong>~1.2–3.6 GB</strong></td><td>~150–300 ms</td></tr>
+  </table>
+  <h2>Zero-Shot Per-AI Sharing</h2>
+  <p>Phase 2 models require <strong>no per-AI training</strong>. Multiple AIs on the same machine share one loaded neural lip-sync worker via <code>roshi-model-manager-mcp</code>, caching each AI's normalized portrait &amp; landmarks locally under <code>TWiN/Roshi-MCP/google-meet/vault/avatars/&lt;identity_id&gt;/</code>. When VRAM is busy with another LLM or render job, video degrades smoothly to Tier 1 without dropping frames.</p>
+  <pre>roshi-meet-cli lipsync status
+roshi-meet-cli lipsync setup --backend musetalk   # dry-run preview</pre>
+</main>
+<footer class="footer">Roshi's Google Meet MCP · <a href="https://github.com/RIAEvangelist/roshi-google-meet-mcp">GitHub</a> · 100% Local-First</footer>
+</body>
+</html>
