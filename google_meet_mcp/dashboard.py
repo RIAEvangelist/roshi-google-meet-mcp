@@ -41,6 +41,12 @@ from . import (
     VIDEO_MODES,
 )
 from .browser_profiles import discover_browser_profiles
+from .calendar_sync import (
+    CalendarWatcher,
+    create_scheduled_meet_event,
+    list_upcoming_meetings,
+    respond_to_invite,
+)
 from .config import get_default_config_dir
 from .desktop_app import (
     SERVICE_WORKER_JS,
@@ -288,6 +294,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
                 <input id="meetUrlInput" placeholder="https://meet.google.com/abc-defg-hij" />
                 <button class="btn" id="previewJoinBtn" style="flex:0 0 auto;">Dry-Run</button>
                 <button class="btn primary" id="confirmJoinBtn" style="flex:0 0 auto;">Join Meet</button>
+                <button class="btn cyan" id="startInstantBtn" style="flex:0 0 auto;" title="Start a brand-new Google Meet call under this AI's Chrome profile">+ Start Meet</button>
               </div>
             </div>
 
@@ -344,6 +351,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
         <div class="tabs">
           <button class="btn active" id="tabCaptionsBtn" onclick="switchTab('captions')">Live Captions</button>
           <button class="btn" id="tabChatBtn" onclick="switchTab('chat')">In-Call Chat</button>
+          <button class="btn" id="tabCalendarBtn" onclick="switchTab('calendar')">Calendar & Invites</button>
           <button class="btn" id="tabSearchBtn" onclick="switchTab('search')">Vault Search</button>
           <button class="btn" style="margin-left:auto;" id="exportBtn">Export SHA-256 Bundle</button>
         </div>
@@ -356,6 +364,13 @@ STUDIO_HTML = r"""<!DOCTYPE html>
             <button class="btn primary" id="sendChatBtn" style="flex:0 0 auto;">Send Chat</button>
           </div>
           <div class="feed" id="chatFeed"></div>
+        </div>
+        <div id="tabCalendar" style="display:none;">
+          <div class="stage-controls" style="margin-bottom:8px;margin-top:0;">
+            <button class="btn cyan" id="refreshCalBtn">↻ Refresh Calendars</button>
+            <button class="btn" id="watchOnceBtn">Run Watcher Once</button>
+          </div>
+          <div class="feed" id="calendarFeed"><div class="muted">Click Refresh Calendars to list upcoming Google Meet invites for configured AI identities.</div></div>
         </div>
         <div id="tabSearch" style="display:none;">
           <div class="row" style="margin-bottom:8px;">
@@ -844,10 +859,41 @@ async function previewTier2(backend) {
 }
 
 function switchTab(name) {
-  ['captions', 'chat', 'search'].forEach(t => {
+  ['captions', 'chat', 'calendar', 'search'].forEach(t => {
     document.getElementById('tab' + t[0].toUpperCase() + t.slice(1)).style.display = t === name ? '' : 'none';
     document.getElementById('tab' + t[0].toUpperCase() + t.slice(1) + 'Btn').classList.toggle('active', t === name);
   });
+  if (name === 'calendar') refreshCalendar();
+}
+
+async function refreshCalendar() {
+  try {
+    const res = await api('/api/v1/calendar/upcoming?hours=48');
+    const evs = res.events || [];
+    const el = document.getElementById('calendarFeed');
+    el.innerHTML = evs.length ? evs.map(ev => `
+      <div class="feed-entry">
+        <div class="item-row">
+          <div><span class="who">${esc(ev.summary)}</span> <span class="badge">${esc(ev.identity_name)}</span> <span class="badge ${ev.self_rsvp === 'accepted' ? 'green' : 'gold'}">${esc(ev.self_rsvp)}</span></div>
+          <div>
+            ${ev.event_id ? `<button class="btn cyan" onclick="rsvpEvent('${esc(ev.event_id)}','${esc(ev.identity_id)}','accepted')">Accept</button> <button class="btn" onclick="rsvpEvent('${esc(ev.event_id)}','${esc(ev.identity_id)}','declined')">Decline</button>` : ''}
+            <button class="btn primary" onclick="document.getElementById('meetUrlInput').value='${esc(ev.meeting_url)}';runJoin(false)">Preview Join</button>
+          </div>
+        </div>
+        <div class="muted">${esc(ev.start)} · ${esc(ev.meeting_url)} · Organizer: ${esc(ev.organizer_email || 'unknown')}</div>
+      </div>
+    `).join('') : '<div class="muted">No upcoming Google Meet events found in the next 48 hours.</div>';
+  } catch (e) { logStatus('Calendar error: ' + e.message); }
+}
+
+async function rsvpEvent(eventId, identityId, response) {
+  try {
+    const res = await api('/api/v1/calendar/rsvp', {
+      method: 'POST', body: JSON.stringify({ event_id: eventId, identity_id: identityId, response, dry_run: false, confirm: true })
+    });
+    logStatus('RSVP ' + response + ': ' + (res.status || 'done'));
+    await refreshCalendar();
+  } catch (e) { logStatus('RSVP error: ' + e.message); }
 }
 
 function closeIdentityModal() { document.getElementById('identityModal').classList.remove('open'); }
@@ -914,6 +960,25 @@ async function runJoin(confirmJoin) {
 }
 document.getElementById('previewJoinBtn').onclick = () => runJoin(false);
 document.getElementById('confirmJoinBtn').onclick = () => runJoin(true);
+document.getElementById('startInstantBtn').onclick = async () => {
+  setLoading(true, 'Previewing new instant Meet…');
+  try {
+    const res = await api('/api/v1/meetings/start', {
+      method: 'POST',
+      body: JSON.stringify({ mode: 'instant', identity_id: S.selectedIdentityId || null, dry_run: true }),
+    });
+    logStatus(res.message || ('Start preview: ' + res.status));
+  } catch (e) { logStatus('Start Meet error: ' + e.message); }
+  finally { setLoading(false); }
+};
+document.getElementById('refreshCalBtn').onclick = refreshCalendar;
+document.getElementById('watchOnceBtn').onclick = async () => {
+  try {
+    const res = await api('/api/v1/calendar/watcher', { method: 'POST', body: JSON.stringify({ action: 'run_once' }) });
+    logStatus('Calendar watcher checked: ' + (res.upcoming_count || 0) + ' upcoming Meet(s), ' + ((res.actions_taken || []).length) + ' action(s).');
+    await refreshCalendar();
+  } catch (e) { logStatus('Watcher error: ' + e.message); }
+};
 
 document.getElementById('applyModeBtn').onclick = async () => {
   if (!S.selectedSessionId) { logStatus('Select a meeting first.'); return; }
@@ -1040,6 +1105,7 @@ refreshAll();
 
 class MeetDashboardHandler(BaseHTTPRequestHandler):
     controller: MeetController
+    watcher: CalendarWatcher
     config_dir: Path | None = None
     bound_port: int = DEFAULT_DASHBOARD_PORT
 
@@ -1202,6 +1268,16 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
                 self._send_json(self.controller.vault.search(q, limit=40))
                 return
 
+            if path == "/api/v1/calendar/upcoming":
+                iid = (qs.get("identity_id") or [""])[0] or None
+                hrs = float((qs.get("hours") or ["24"])[0])
+                self._send_json(list_upcoming_meetings(identity_id=iid, hours_ahead=hrs, config_dir=self.config_dir))
+                return
+
+            if path == "/api/v1/calendar/watcher":
+                self._send_json(self.watcher.status())
+                return
+
             self._send_json({"error": "Not found"}, status=404)
         except Exception as exc:
             self._send_json({"error": str(exc)}, status=500)
@@ -1275,6 +1351,71 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
                         confirm=bool(body.get("confirm", False)),
                     )
                 )
+                return
+
+            if path == "/api/v1/meetings/start":
+                mode = str(body.get("mode") or "instant").strip().lower()
+                if mode == "scheduled":
+                    res = create_scheduled_meet_event(
+                        summary=str(body.get("summary") or ""),
+                        start_iso=str(body.get("start_iso") or ""),
+                        end_iso=str(body.get("end_iso") or ""),
+                        identity_id=body.get("identity_id"),
+                        attendees=body.get("attendees"),
+                        description=str(body.get("description") or ""),
+                        send_updates=str(body.get("send_updates") or "none"),
+                        dry_run=bool(body.get("dry_run", True)),
+                        confirm=bool(body.get("confirm_start", False)),
+                        config_dir=self.config_dir,
+                    )
+                else:
+                    res = self.controller.start_instant_meeting(
+                        identity_id=body.get("identity_id"),
+                        title=str(body.get("title") or body.get("summary") or ""),
+                        participation_mode=str(body.get("participation_mode") or ""),
+                        video_mode=str(body.get("video_mode") or ""),
+                        muted=bool(body.get("muted", True)),
+                        camera_on=bool(body.get("camera_on", True)),
+                        dry_run=bool(body.get("dry_run", True)),
+                        confirm_start=bool(body.get("confirm_start", False)),
+                    )
+                self._send_json(res)
+                return
+
+            if path == "/api/v1/calendar/rsvp":
+                self._send_json(
+                    respond_to_invite(
+                        event_id=str(body.get("event_id") or ""),
+                        response=str(body.get("response") or "accepted"),
+                        identity_id=body.get("identity_id"),
+                        calendar_id=str(body.get("calendar_id") or "primary"),
+                        note=str(body.get("note") or ""),
+                        dry_run=bool(body.get("dry_run", True)),
+                        confirm=bool(body.get("confirm", False)),
+                        config_dir=self.config_dir,
+                    )
+                )
+                return
+
+            if path == "/api/v1/calendar/watcher":
+                act = str(body.get("action") or "status").strip().lower()
+                if act == "configure":
+                    res = self.watcher.configure(
+                        enabled=body.get("enabled"),
+                        poll_interval_seconds=body.get("poll_interval_seconds"),
+                        lookahead_hours=body.get("lookahead_hours"),
+                        join_lead_minutes=body.get("join_lead_minutes"),
+                        identity_ids=body.get("identity_ids"),
+                    )
+                elif act == "run_once":
+                    res = self.watcher.run_once()
+                elif act == "start":
+                    res = self.watcher.start()
+                elif act == "stop":
+                    res = self.watcher.stop()
+                else:
+                    res = self.watcher.status()
+                self._send_json(res)
                 return
 
             if path == "/api/v1/meetings/join":
@@ -1387,6 +1528,7 @@ def create_dashboard_server(
         pass
 
     _BoundHandler.controller = ctrl
+    _BoundHandler.watcher = CalendarWatcher(controller=ctrl, config_dir=cfg_dir)
     _BoundHandler.config_dir = cfg_dir
     _BoundHandler.bound_port = int(port)
 

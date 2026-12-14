@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.0-d4a853?style=flat-square" alt="Version 0.1.0" />
+  <img src="https://img.shields.io/badge/version-0.2.0-d4a853?style=flat-square" alt="Version 0.2.0" />
   <img src="https://img.shields.io/badge/python-%3E%3D3.10-38bdf8?style=flat-square" alt="Python >= 3.10" />
   <img src="https://img.shields.io/badge/MCP-stdio%20%7C%20Streamable%20HTTP-0e192b?style=flat-square" alt="MCP" />
   <img src="https://img.shields.io/badge/hosts-Hermes%20%7C%20Antigravity%20%7C%20Codex%20%7C%20Claude%20%7C%20VS%20Code-d4a853?style=flat-square" alt="Multi-AI Hosts" />
@@ -41,6 +41,10 @@
 - **Phase 1 + Phase 2 Local Real-Time Lip-Sync Video**:
   - **Tier 1 (`tier1_portrait_viseme`)**: Always-ready **0 MB VRAM**, `< 20 ms` latency, `20 fps` viseme lip-sync, natural blinking, gentle breathing sway, speaking aura ring, and raised-hand badge.
   - **Tier 2 (`tier2_neural_lipsync`)**: Zero-shot per-identity local neural talking-head video (**MuseTalk 1.5**, **FasterLivePortrait + JoyVASA**, **Ditto-TalkingHead**, **Wav2Lip-ONNX**) sharing one GPU worker across multiple AIs on the same machine, coordinated with `roshi-model-manager-mcp` (`https://roshi.models.local/`) with automatic fallback to Tier 1 if VRAM is busy.
+- **Start Calls, Watch Calendars & Accept Invites**:
+  - **Start Calls (`start_meeting`)**: Launch an instant Google Meet (`meet.google.com/new`) under the AI's own Chrome profile or schedule a Google Calendar event with `--gvc` Meet link & attendees (`dry_run=True` preview default).
+  - **Calendar Watcher (`get_upcoming_meetings`, `manage_calendar_watcher`)**: Monitors each AI identity's Google Calendar for upcoming Meet links and pending invites, posts Agent Board alerts before start, and supports opt-in policy-gated auto-accept / auto-join strictly for `trusted_organizers`.
+  - **RSVP to Invites (`respond_to_meeting_invite`)**: Accept, tentatively accept, or decline Google Meet calendar invitations under each AI's own Google email.
 - **Native Meet Actions & Etiquette Guardrails**:
   - Join/leave (`dry_run=True` preview by default), mute/unmute, camera on/off, **raise/lower hand**, **emoji reactions**, **live captions observer**, **in-call chat**, and **participant roster**.
   - Three speaking modes: **Whisper / Approval** (default — stages speech until approved), **Raise-Hand Queue**, and opt-in **Live Conversational** with instant **barge-in auto-mute**.

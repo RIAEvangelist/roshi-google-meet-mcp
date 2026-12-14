@@ -23,6 +23,12 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from . import CANONICAL_URL, DEFAULT_DASHBOARD_PORT, SERVICE_ID, SERVICE_NAME, VERSION
+from .calendar_sync import (
+    CalendarWatcher,
+    create_scheduled_meet_event,
+    list_upcoming_meetings,
+    respond_to_invite,
+)
 from .desktop_app import open_dashboard_window
 from .hosting import disable_intranet, enable_intranet, get_hosting_status, rotate_token
 from .identities import delete_identity, get_identity, list_identities, set_default_identity, upsert_identity
@@ -40,6 +46,7 @@ from .roshi_ecosystem import ensure_service_started_via_server_manager, is_local
 
 mcp = FastMCP(SERVICE_ID)
 _CONTROLLER = MeetController()
+_WATCHER = CalendarWatcher(controller=_CONTROLLER)
 
 
 def _json(obj: Any) -> str:
@@ -184,6 +191,133 @@ def leave_meeting(session_id: str) -> str:
 
 
 @mcp.tool()
+def start_meeting(
+    mode: str = "instant",
+    identity_id: str = "",
+    summary: str = "",
+    start_iso: str = "",
+    end_iso: str = "",
+    attendees: list[str] | None = None,
+    description: str = "",
+    send_updates: str = "none",
+    participation_mode: str = "",
+    video_mode: str = "",
+    muted: bool = True,
+    camera_on: bool = True,
+    dry_run: bool = True,
+    confirm_start: bool = False,
+) -> str:
+    """Preview (`dry_run=True` default) or start a brand-new Google Meet call.
+
+    - `mode="instant"`: opens `https://meet.google.com/new` in the AI identity's own Chrome profile,
+      injects its avatar/voice WebRTC bridge, and returns the live `https://meet.google.com/xxx-xxxx-xxx` URL.
+    - `mode="scheduled"`: creates a Google Calendar event with `--gvc` (attaching a real Google Meet link)
+      and optional `attendees` on that AI's calendar.
+    """
+    clean_mode = str(mode or "instant").strip().lower()
+    if clean_mode == "scheduled":
+        return _json(
+            create_scheduled_meet_event(
+                summary=summary,
+                start_iso=start_iso,
+                end_iso=end_iso,
+                identity_id=identity_id or None,
+                attendees=attendees,
+                description=description,
+                send_updates=send_updates,
+                dry_run=dry_run,
+                confirm=confirm_start,
+            )
+        )
+    return _json(
+        _CONTROLLER.start_instant_meeting(
+            identity_id=identity_id or None,
+            title=summary,
+            participation_mode=participation_mode,
+            video_mode=video_mode,
+            muted=muted,
+            camera_on=camera_on,
+            dry_run=dry_run,
+            confirm_start=confirm_start,
+        )
+    )
+
+
+@mcp.tool()
+def get_upcoming_meetings(
+    identity_id: str = "",
+    hours_ahead: float = 24.0,
+    include_declined: bool = False,
+) -> str:
+    """Watch/list upcoming Google Meet calls and pending calendar invitations across one or all configured AI identities."""
+    return _json(
+        list_upcoming_meetings(
+            identity_id=identity_id or None,
+            hours_ahead=hours_ahead,
+            include_declined=include_declined,
+        )
+    )
+
+
+@mcp.tool()
+def respond_to_meeting_invite(
+    event_id: str,
+    response: str = "accepted",
+    identity_id: str = "",
+    calendar_id: str = "primary",
+    note: str = "",
+    dry_run: bool = True,
+    confirm: bool = False,
+) -> str:
+    """Preview (`dry_run=True` default) or RSVP (`accepted` | `tentative` | `declined`) to a Google Meet calendar invitation under the AI's own Google email."""
+    return _json(
+        respond_to_invite(
+            event_id=event_id,
+            response=response,
+            identity_id=identity_id or None,
+            calendar_id=calendar_id,
+            note=note,
+            dry_run=dry_run,
+            confirm=confirm,
+        )
+    )
+
+
+@mcp.tool()
+def manage_calendar_watcher(
+    action: str = "status",
+    enabled: bool | None = None,
+    poll_interval_seconds: int | None = None,
+    lookahead_hours: float | None = None,
+    join_lead_minutes: float | None = None,
+    identity_ids: list[str] | None = None,
+) -> str:
+    """Manage the AI calendar watcher (`status` | `configure` | `run_once` | `start` | `stop`).
+
+    Polls watched AI calendars for upcoming Google Meet calls, posts Agent Board reminders before start,
+    and optionally executes policy-gated auto-accept / auto-join strictly for `trusted_organizers`.
+    """
+    act = str(action or "status").strip().lower()
+    if act == "configure":
+        return _json(
+            _WATCHER.configure(
+                enabled=enabled,
+                poll_interval_seconds=poll_interval_seconds,
+                lookahead_hours=lookahead_hours,
+                join_lead_minutes=join_lead_minutes,
+                identity_ids=identity_ids,
+            )
+        )
+    if act == "run_once":
+        return _json(_WATCHER.run_once())
+    if act == "start":
+        return _json(_WATCHER.start())
+    if act == "stop":
+        return _json(_WATCHER.stop())
+    return _json(_WATCHER.status())
+
+
+@mcp.tool()
 def get_meeting_state(session_id: str) -> str:
     """Poll live Google Meet state: active speaker, participant roster, new live captions (saved to vault), hand-raise/mic/cam state, and speech approval queue."""
     return _json(_CONTROLLER.poll_meeting_state(session_id))
@@ -267,9 +401,14 @@ def manage_policy(
     allow_live_conversational: bool | None = None,
     allow_chat_send: bool | None = None,
     allow_reactions_and_hand_raise: bool | None = None,
+    allow_start_meetings: bool | None = None,
+    allow_rsvp_invites: bool | None = None,
+    allow_auto_accept_invites: bool | None = None,
+    allow_auto_join_scheduled: bool | None = None,
     allow_audio_recording: bool | None = None,
     ai_disclosure_required: bool | None = None,
     barge_in_auto_mute: bool | None = None,
+    trusted_organizers: list[str] | None = None,
     ignored_meeting_codes: list[str] | None = None,
     ignored_participants: list[str] | None = None,
 ) -> str:
@@ -283,9 +422,14 @@ def manage_policy(
         "allow_live_conversational": allow_live_conversational,
         "allow_chat_send": allow_chat_send,
         "allow_reactions_and_hand_raise": allow_reactions_and_hand_raise,
+        "allow_start_meetings": allow_start_meetings,
+        "allow_rsvp_invites": allow_rsvp_invites,
+        "allow_auto_accept_invites": allow_auto_accept_invites,
+        "allow_auto_join_scheduled": allow_auto_join_scheduled,
         "allow_audio_recording": allow_audio_recording,
         "ai_disclosure_required": ai_disclosure_required,
         "barge_in_auto_mute": barge_in_auto_mute,
+        "trusted_organizers": trusted_organizers,
         "ignored_meeting_codes": ignored_meeting_codes,
         "ignored_participants": ignored_participants,
     }

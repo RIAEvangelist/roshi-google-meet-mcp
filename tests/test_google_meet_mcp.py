@@ -12,6 +12,13 @@ from pathlib import Path
 
 import pytest
 
+from google_meet_mcp.calendar_sync import (
+    CalendarWatcher,
+    create_scheduled_meet_event,
+    extract_meet_link_from_event,
+    list_upcoming_meetings,
+    respond_to_invite,
+)
 from google_meet_mcp.dashboard import create_dashboard_server
 from google_meet_mcp.hosting import authorize_request, disable_intranet, enable_intranet, get_hosting_status, rotate_token
 from google_meet_mcp.identities import delete_identity, get_identity, list_identities, set_default_identity, upsert_identity
@@ -277,6 +284,94 @@ def test_hosting_and_dashboard_http(tmp_path: Path):
             html = resp.read().decode("utf-8")
             assert "Roshi's Google Meet Studio" in html
             assert "previewCanvas" in html
+            assert "Calendar & Invites" in html
+        with opener.open(f"http://127.0.0.1:{port}/api/v1/calendar/watcher", timeout=3.0) as resp:
+            wst = json.loads(resp.read().decode("utf-8"))
+            assert wst["running"] is False
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_calendar_watcher_start_meeting_and_invite_rsvp(tmp_path: Path):
+    import datetime as dt
+
+    cfg = tmp_path / "state"
+    upsert_identity(
+        identity_id="ai-alpha",
+        display_name="Alpha (AI)",
+        email="alpha@example.com",
+        config_dir=cfg,
+    )
+    pol = load_policy(cfg)
+    pol.trusted_organizers = ["host@example.com"]
+    pol.ignored_meeting_codes = ["zzz-yyyy-xxx"]
+    save_policy(pol, cfg)
+
+    code, url = extract_meet_link_from_event(
+        {"conferenceData": {"entryPoints": [{"uri": "https://meet.google.com/abc-defg-hij"}]}}
+    )
+    assert code == "abc-defg-hij"
+    assert url == "https://meet.google.com/abc-defg-hij"
+
+    soon = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=1)).isoformat()
+    later = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=31)).isoformat()
+    (cfg / "local_calendar_events.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "ev-001",
+                    "identity_id": "ai-alpha",
+                    "summary": "Design Review",
+                    "hangoutLink": "https://meet.google.com/abc-defg-hij",
+                    "start": {"dateTime": soon},
+                    "end": {"dateTime": later},
+                    "organizer": {"email": "host@example.com"},
+                    "attendees": [{"email": "alpha@example.com", "responseStatus": "needsAction"}],
+                },
+                {
+                    "id": "ev-blocked",
+                    "identity_id": "ai-alpha",
+                    "summary": "Ignored Meeting",
+                    "hangoutLink": "https://meet.google.com/zzz-yyyy-xxx",
+                    "start": {"dateTime": soon},
+                    "end": {"dateTime": later},
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    upcoming = list_upcoming_meetings(identity_id="ai-alpha", hours_ahead=4, config_dir=cfg)
+    assert upcoming["count"] == 1
+    ev = upcoming["events"][0]
+    assert ev["event_id"] == "ev-001"
+    assert ev["organizer_trusted"] is True
+    assert ev["self_rsvp"] == "needsAction"
+
+    rsvp_prev = respond_to_invite(event_id="ev-001", response="accepted", identity_id="ai-alpha", dry_run=True, config_dir=cfg)
+    assert rsvp_prev["dry_run"] is True
+    assert rsvp_prev["preview"]["response"] == "accepted"
+
+    sched_prev = create_scheduled_meet_event(
+        summary="AI Sync",
+        start_iso=soon,
+        end_iso=later,
+        identity_id="ai-alpha",
+        attendees=["host@example.com"],
+        dry_run=True,
+        config_dir=cfg,
+    )
+    assert sched_prev["dry_run"] is True
+    assert sched_prev["preview"]["attach_google_meet"] is True
+
+    ctrl = MeetController(config_dir=cfg, vault_dir=tmp_path / "vault", avatars_dir=tmp_path / "avatars", audio_dir=tmp_path / "audio")
+    inst_prev = ctrl.start_instant_meeting(identity_id="ai-alpha", title="Quick Sync", dry_run=True)
+    assert inst_prev["dry_run"] is True
+    assert inst_prev["preview"]["launch_url"] == "https://meet.google.com/new"
+
+    watcher = CalendarWatcher(controller=ctrl, config_dir=cfg)
+    watcher.configure(join_lead_minutes=5.0, identity_ids=["ai-alpha"])
+    run_res = watcher.run_once()
+    assert run_res["upcoming_count"] == 1
+    assert any(a["action"] == "notified_upcoming" for a in run_res["actions_taken"])

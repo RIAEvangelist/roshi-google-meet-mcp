@@ -368,6 +368,158 @@ class MeetController:
                 "error": str(exc),
             }
 
+    def start_instant_meeting(
+        self,
+        *,
+        identity_id: str | None = None,
+        title: str = "",
+        participation_mode: str = "",
+        video_mode: str = "",
+        muted: bool = True,
+        camera_on: bool = True,
+        dry_run: bool = True,
+        confirm_start: bool = False,
+    ) -> dict[str, Any]:
+        """Preview (`dry_run=True` default) or start a brand-new instant Google Meet call via `meet.google.com/new`."""
+        pol = self._policy()
+        if not pol.allow_start_meetings:
+            raise PolicyViolationError("Starting new Google Meet calls is disabled by local policy.")
+        ident = self._get_identity_or_raise(identity_id)
+        eff_mode = str(participation_mode or ident.get("participation_mode") or "whisper_approval").strip().lower()
+        if eff_mode not in PARTICIPATION_MODES:
+            raise ValueError(f"Invalid participation_mode: {eff_mode}")
+        eff_video = str(video_mode or ident.get("video_mode") or "auto").strip().lower()
+        tier_info = resolve_effective_video_tier(requested_mode=eff_video)
+
+        preview = {
+            "mode": "instant",
+            "launch_url": "https://meet.google.com/new",
+            "title": title or f"{ident['display_name']} Instant Meet",
+            "identity_id": ident["identity_id"],
+            "identity_name": ident["display_name"],
+            "identity_email": ident["email"],
+            "browser_id": ident["browser_id"],
+            "profile_directory": ident["profile_directory"],
+            "participation_mode": eff_mode,
+            "video_tier": tier_info["tier"],
+            "muted": bool(muted),
+            "camera_on": bool(camera_on) and tier_info["tier"] != "camera_off",
+        }
+        if dry_run or not confirm_start:
+            return {
+                "dry_run": True,
+                "status": "preview",
+                "message": (
+                    f"Dry-run preview to start a new instant Google Meet call (`https://meet.google.com/new`) "
+                    f"as {ident['display_name']} ({ident['email'] or 'no email'}). Pass dry_run=False and confirm_start=True to start."
+                ),
+                "preview": preview,
+            }
+
+        avatar_uri = get_avatar_data_uri(ident, avatars_dir=self.avatars_dir)
+        if not avatar_uri and ident.get("avatar_exists"):
+            prepare_identity_avatar(ident, avatars_dir=self.avatars_dir)
+            avatar_uri = get_avatar_data_uri(ident, avatars_dir=self.avatars_dir)
+
+        try:
+            import time
+
+            client = self._connect_bridge_for_identity(ident)
+            tab_info, _ = client.ensure_tab(
+                "https://meet.google.com/new",
+                match_prefixes=["__always_new_meet__"],
+                activate=True,
+                force_new=True,
+                timeout=25.0,
+            )
+            tab_id = int(tab_info["id"])
+            live_url = ""
+            code = ""
+            for _ in range(16):
+                cur = str(client.eval_js(tab_id, "location.href", timeout=5.0) or "")
+                m = _MEET_CODE_RE.search(cur)
+                if m:
+                    code = m.group(1).lower()
+                    live_url = f"https://meet.google.com/{code}"
+                    break
+                time.sleep(0.5)
+            if not code:
+                code = f"new-{uuid.uuid4().hex[:6]}"
+                live_url = str(client.eval_js(tab_id, "location.href", timeout=5.0) or "https://meet.google.com/new")
+
+            meeting_rec = self.vault.create_meeting(
+                meeting_code=code,
+                meeting_url=live_url,
+                identity_id=ident["identity_id"],
+                identity_email=ident["email"],
+                identity_name=ident["display_name"],
+                title=preview["title"],
+                participation_mode=eff_mode,
+                video_tier=tier_info["tier"],
+                tab_id=tab_id,
+                status="active",
+                muted=preview["muted"],
+                camera_on=preview["camera_on"],
+                meta={"started_by_ai": True, "mode": "instant"},
+            )
+            sid = meeting_rec["session_id"]
+            boot_js = build_bootstrap_call_js(
+                {
+                    "sessionId": sid,
+                    "identityId": ident["identity_id"],
+                    "displayName": ident["display_name"],
+                    "aiBadge": ident.get("ai_disclosure_badge") or "AI",
+                    "accentColor": ident.get("accent_color") or "#38bdf8",
+                    "avatarDataUri": avatar_uri,
+                    "width": 480,
+                    "height": 360,
+                    "fps": 20,
+                    "aiDisclosure": pol.ai_disclosure_required,
+                    "bargeInAutoMute": pol.barge_in_auto_mute,
+                    "participationMode": eff_mode,
+                }
+            )
+            boot_res = client.eval_js(tab_id, boot_js, timeout=15.0)
+            if preview["muted"]:
+                client.eval_js(tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0)
+            if not preview["camera_on"]:
+                client.eval_js(tab_id, "window.__roshiMeetBridge.action('camera_off')", timeout=5.0)
+            client.eval_js(tab_id, "window.__roshiMeetBridge.action('toggle_captions')", timeout=5.0)
+
+            with _LOCK:
+                self._active_tabs[sid] = {
+                    "client": client,
+                    "tab_id": tab_id,
+                    "identity_id": ident["identity_id"],
+                    "meeting_code": code,
+                }
+            self.vault.record_action(
+                session_id=sid,
+                identity_id=ident["identity_id"],
+                action="start_instant_meeting",
+                detail={"tab_id": tab_id, "meeting_url": live_url, "boot": boot_res},
+            )
+            publish_agent_board_event(
+                subject=f"{ident['display_name']} started Google Meet {code}",
+                body=f"Live Meet link: {live_url} (Session {sid})",
+                topic="meet.started",
+            )
+            return {
+                "dry_run": False,
+                "status": "started",
+                "meeting_code": code,
+                "meeting_url": live_url,
+                "session": self.vault.get_meeting(sid),
+            }
+        except Exception as exc:
+            return {
+                "dry_run": False,
+                "status": "start_failed",
+                "required_browser": ident["browser_id"],
+                "required_account": ident["email"] or ident["display_name"],
+                "error": str(exc),
+            }
+
     def leave_meeting(self, session_id: str) -> dict[str, Any]:
         meeting = self.vault.get_meeting(session_id)
         if not meeting:

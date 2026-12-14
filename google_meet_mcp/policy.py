@@ -41,10 +41,15 @@ class MeetPolicy:
     allow_live_conversational: bool = False
     allow_chat_send: bool = True
     allow_reactions_and_hand_raise: bool = True
+    allow_start_meetings: bool = True
+    allow_rsvp_invites: bool = True
+    allow_auto_accept_invites: bool = False
+    allow_auto_join_scheduled: bool = False
     allow_audio_recording: bool = False
     ai_disclosure_required: bool = True
     barge_in_auto_mute: bool = True
     max_utterance_chars: int = 800
+    trusted_organizers: list[str] = field(default_factory=list)
     ignored_meeting_codes: list[str] = field(default_factory=list)
     ignored_domains: list[str] = field(default_factory=list)
     ignored_participants: list[str] = field(default_factory=list)
@@ -59,11 +64,29 @@ class MeetPolicy:
     def from_dict(cls, data: dict[str, Any]) -> "MeetPolicy":
         defaults = cls().to_dict()
         merged = {k: data.get(k, v) for k, v in defaults.items()}
-        for list_key in ("ignored_meeting_codes", "ignored_domains", "ignored_participants", "redaction_patterns"):
+        for list_key in (
+            "trusted_organizers",
+            "ignored_meeting_codes",
+            "ignored_domains",
+            "ignored_participants",
+            "redaction_patterns",
+        ):
             val = merged.get(list_key)
             merged[list_key] = [str(x).strip() for x in (val or []) if str(x).strip()]
         merged["max_utterance_chars"] = max(80, min(4000, int(merged.get("max_utterance_chars") or 800)))
         return cls(**merged)
+
+    def is_organizer_trusted(self, organizer_email: str) -> bool:
+        clean = str(organizer_email or "").strip().lower()
+        if not clean:
+            return False
+        for entry in self.trusted_organizers:
+            e = entry.strip().lower()
+            if not e:
+                continue
+            if e == "*" or e == clean or (e.startswith("@") and clean.endswith(e)):
+                return True
+        return False
 
     def normalize_meeting_code(self, meeting_url_or_code: str) -> str:
         raw = str(meeting_url_or_code or "").strip().lower()

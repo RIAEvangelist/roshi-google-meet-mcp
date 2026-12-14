@@ -17,7 +17,9 @@ description: 100% local multi-AI Google Meet MCP — per-AI Google email/Chrome 
 - **Tier 2 (`tier2_neural_lipsync`)**: Zero-shot per-identity real-time neural lip-sync (**MuseTalk 1.5**, **FasterLivePortrait + JoyVASA**, **Ditto-TalkingHead**, **Wav2Lip-ONNX**) sharing one GPU worker across multiple AIs on the same machine, coordinated with `roshi-model-manager-mcp` (`https://roshi.models.local/`). Auto-falls back to Tier 1 if VRAM is busy.
 - Inspect status with `manage_lipsync_engine(action="status")` and preview Tier 2 setup with `manage_lipsync_engine(action="setup_tier2", backend="musetalk", dry_run=True)`.
 
-## 3. Safe Live Google Meet Participation
+## 3. Start Calls, Watch Calendars, Accept Invites & Safe Live Participation
+- **Start a call**: `start_meeting(mode="instant", identity_id="...", dry_run=True)` opens `meet.google.com/new` in the AI's Chrome profile, or `start_meeting(mode="scheduled", summary="...", start_iso="...", end_iso="...", attendees=[...], dry_run=True)` creates a Google Calendar event with a live Google Meet conference link.
+- **Watch calendars & RSVP**: `get_upcoming_meetings(identity_id="...", hours_ahead=24)` lists upcoming Meet calls and pending invites; `respond_to_meeting_invite(event_id="...", response="accepted"|"tentative"|"declined", dry_run=True)` RSVPs under the AI's own email; `manage_calendar_watcher(action="status"|"configure"|"run_once"|"start"|"stop")` monitors upcoming calls and enforces `trusted_organizers` allowlists for opt-in auto-accept / auto-join.
 - Always preview joins first: `join_meeting(meeting_url_or_code="...", identity_id="...", dry_run=True)`. Only pass `dry_run=False, confirm_join=True` once authorized.
 - Etiquette modes:
   1. `whisper_approval` (default): `speak_in_meeting(...)` stages utterances in the speech queue until approved (`approve_queued_speech` or click **Approve & Speak** in `https://roshi.meet.local/`).

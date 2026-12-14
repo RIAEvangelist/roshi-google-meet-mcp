@@ -12,6 +12,12 @@ import sys
 from typing import Any
 
 from . import DEFAULT_DASHBOARD_PORT, SERVICE_ID, SERVICE_NAME, VERSION
+from .calendar_sync import (
+    CalendarWatcher,
+    create_scheduled_meet_event,
+    list_upcoming_meetings,
+    respond_to_invite,
+)
 from .dashboard import run_dashboard_server
 from .desktop_app import open_dashboard_window
 from .hosting import disable_intranet, enable_intranet, get_hosting_status, rotate_token
@@ -68,6 +74,32 @@ def build_parser() -> argparse.ArgumentParser:
     psub.add_parser("show", help="Show active policy")
     psub.add_parser("lock", help="Lock policy via CLI so MCP tools cannot weaken safety rules")
     psub.add_parser("unlock", help="Unlock policy via CLI")
+
+    # calendar & invites
+    pc = sub.add_parser("calendar", help="Watch calendars, list upcoming Meet calls, and RSVP to invites")
+    csub = pc.add_subparsers(dest="ccmd", required=True)
+    cl = csub.add_parser("upcoming", help="List upcoming Google Meet calls for an AI identity (or all)")
+    cl.add_argument("--identity", default="")
+    cl.add_argument("--hours", type=float, default=24.0)
+    cr = csub.add_parser("rsvp", help="RSVP to a Google Meet calendar invite")
+    cr.add_argument("event_id")
+    cr.add_argument("--status", default="accepted", choices=["accepted", "tentative", "declined"])
+    cr.add_argument("--identity", default="")
+    cr.add_argument("--note", default="")
+    cr.add_argument("--confirm", action="store_true", help="Actually send RSVP (default is dry-run preview)")
+    cw = csub.add_parser("watch", help="Run calendar watcher once or inspect status")
+    cw.add_argument("--run-once", action="store_true")
+
+    # start meeting
+    pst = sub.add_parser("start", help="Start an instant or scheduled Google Meet call")
+    pst.add_argument("--mode", default="instant", choices=["instant", "scheduled"])
+    pst.add_argument("--identity", default="")
+    pst.add_argument("--summary", default="")
+    pst.add_argument("--start", dest="start_iso", default="")
+    pst.add_argument("--end", dest="end_iso", default="")
+    pst.add_argument("--attendee", action="append", default=[])
+    pst.add_argument("--send-updates", default="none")
+    pst.add_argument("--confirm", action="store_true", help="Actually start/schedule (default is dry-run preview)")
 
     # search & export
     ps = sub.add_parser("search", help="FTS5 search across vaulted meetings, captions, and chat")
@@ -148,6 +180,50 @@ def main(argv: list[str] | None = None) -> int:
             _dump(set_policy_cli_lock(True).to_dict())
         elif args.pcmd == "unlock":
             _dump(set_policy_cli_lock(False).to_dict())
+        return 0
+
+    if args.cmd == "calendar":
+        if args.ccmd == "upcoming":
+            _dump(list_upcoming_meetings(identity_id=args.identity or None, hours_ahead=args.hours))
+        elif args.ccmd == "rsvp":
+            _dump(
+                respond_to_invite(
+                    event_id=args.event_id,
+                    response=args.status,
+                    identity_id=args.identity or None,
+                    note=args.note,
+                    dry_run=not args.confirm,
+                    confirm=bool(args.confirm),
+                )
+            )
+        elif args.ccmd == "watch":
+            w = CalendarWatcher(controller=ctrl)
+            _dump(w.run_once() if args.run_once else w.status())
+        return 0
+
+    if args.cmd == "start":
+        if args.mode == "scheduled":
+            _dump(
+                create_scheduled_meet_event(
+                    summary=args.summary,
+                    start_iso=args.start_iso,
+                    end_iso=args.end_iso,
+                    identity_id=args.identity or None,
+                    attendees=args.attendee,
+                    send_updates=args.send_updates,
+                    dry_run=not args.confirm,
+                    confirm=bool(args.confirm),
+                )
+            )
+        else:
+            _dump(
+                ctrl.start_instant_meeting(
+                    identity_id=args.identity or None,
+                    title=args.summary,
+                    dry_run=not args.confirm,
+                    confirm_start=bool(args.confirm),
+                )
+            )
         return 0
 
     if args.cmd == "search":
