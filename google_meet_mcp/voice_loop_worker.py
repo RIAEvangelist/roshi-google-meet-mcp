@@ -44,11 +44,17 @@ def _ensure_model_downloaded(model_dir: Path, repo_id: str) -> Path:
     return model_dir
 
 
-def _clean_spoken_reply(raw: str) -> str:
+def _clean_spoken_reply(raw: str, identity_name: str = "") -> str:
     txt = str(raw or "").strip()
-    # Strip any leaked chat template tokens or markdown formatting
+    # Strip any leaked chat template tokens, speaker prefixes ("Kit: ..."), or markdown formatting
     txt = re.sub(r"<\|[^|]+\|>", "", txt)
     txt = re.sub(r"[*_`#]+", "", txt)
+    txt = re.sub(r"^(?:assistant|ai)\s*:\s*", "", txt, flags=re.IGNORECASE)
+    if identity_name:
+        short_name = identity_name.split("(")[0].strip()
+        for nm in (identity_name.strip(), short_name):
+            if nm:
+                txt = re.sub(rf"^{re.escape(nm)}\s*:\s*", "", txt, flags=re.IGNORECASE)
     txt = re.sub(r"\s+", " ", txt).strip()
     # Keep spoken turns punchy (at most 2 sentences)
     parts = re.split(r"(?<=[.!?])\s+", txt)
@@ -169,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
         ts = time.perf_counter()
         try:
             raw_out = str(pipe.generate(prompt, cfg))
-            reply = _clean_spoken_reply(raw_out)
+            reply = _clean_spoken_reply(raw_out, identity_name=str(args.identity_name or ""))
             llm_ms = int((time.perf_counter() - ts) * 1000)
             if reply:
                 history.append(("assistant", reply))
