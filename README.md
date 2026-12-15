@@ -30,6 +30,18 @@
   <img src="https://img.shields.io/badge/license-MIT-34d399?style=flat-square" alt="MIT License" />
 </p>
 
+<p align="center">
+  <strong>Available On:</strong>
+  <a href="https://glama.ai/mcp/servers/RIAEvangelist/roshi-google-meet-mcp"><strong>Glama Directory</strong></a> ·
+  <a href="https://github.com/RIAEvangelist/roshi-google-meet-mcp">GitHub Repository</a>
+</p>
+
+<p align="center">
+  <a href="https://glama.ai/mcp/servers/RIAEvangelist/roshi-google-meet-mcp">
+    <img width="380" height="200" src="https://glama.ai/mcp/servers/RIAEvangelist/roshi-google-meet-mcp/badge" alt="Roshi's Google Meet MCP on Glama" />
+  </a>
+</p>
+
 > **100% Local-First Notice:** `roshi-google-meet-mcp` is designed to be **installed and run locally on your own machine, device, or private server** — never a cloud SaaS. All AI identities, canonical portraits, meeting transcripts, live captions, in-call chat logs, and local lip-sync weights stay strictly on hardware you control under your OS-native `TWiN/Roshi-MCP/google-meet/` directory. Local-Only (`127.0.0.1`) by default; optional Intranet (LAN) sharing is strictly opt-in with Bearer authentication.
 
 ---
