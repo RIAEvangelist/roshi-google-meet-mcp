@@ -25,7 +25,7 @@ from typing import Any
 
 MEET_BRIDGE_BOOTSTRAP_JS = r"""
 (function(cfg) {
-  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.2.1') {
+  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.2.2') {
     window.__roshiMeetBridge.updateConfig(cfg);
     return { installed: true, reused: true, sessionId: window.__roshiMeetBridge.cfg.sessionId };
   }
@@ -45,6 +45,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       canvasTextBadges: false,
       bargeInAutoMute: true,
       participationMode: 'whisper_approval',
+      faceAnchors: null,
     }, cfg || {}),
     handRaised: false,
     speaking: false,
@@ -70,8 +71,13 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
     avatarImg: null,
     avatarLoaded: false,
     rafId: 0,
-    blinkUntilMs: 0,
-    nextBlinkMs: Date.now() + 2600,
+    gazeX: 0,
+    gazeY: 0,
+    targetGazeX: 0,
+    targetGazeY: 0,
+    nextSaccadeMs: Date.now() + 1800,
+    blinkStartMs: 0,
+    nextBlinkMs: Date.now() + 3000,
     origTitle: document.title,
     origGetUserMedia: null,
     overlayHost: null,
@@ -163,25 +169,118 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       const breath = 1.0 + Math.sin(now / 2100) * 0.008 + level.energy * 0.012;
 
       if (state.avatarLoaded && state.avatarImg) {
-        ctx.save();
-        ctx.translate(w / 2 + swayX, h / 2 + swayY);
-        ctx.scale(breath, breath);
+        // Real-pixel eye saccades + smooth eyelid blink + jaw-slice anatomical lip-sync
+        if (now >= state.nextSaccadeMs) {
+          if (Math.random() < 0.5) {
+            state.targetGazeX = 0; state.targetGazeY = 0;
+          } else {
+            state.targetGazeX = (Math.random() < 0.5 ? -1 : 1) * (1.8 + Math.random() * 1.8);
+            state.targetGazeY = (Math.random() - 0.5) * 1.4;
+          }
+          state.nextSaccadeMs = now + 2000 + Math.floor(Math.random() * 2600);
+        }
+        state.gazeX += (state.targetGazeX - state.gazeX) * 0.25;
+        state.gazeY += (state.targetGazeY - state.gazeY) * 0.25;
+
+        let blinkAmt = 0;
+        if (now >= state.nextBlinkMs) {
+          state.blinkStartMs = now;
+          state.nextBlinkMs = now + 3400 + Math.floor(Math.random() * 3200);
+        }
+        if (state.blinkStartMs && now - state.blinkStartMs < 185) {
+          blinkAmt = Math.sin(((now - state.blinkStartMs) / 185.0) * Math.PI);
+        }
+
+        const anchors = state.cfg.faceAnchors || {};
         const img = state.avatarImg;
         const scale = Math.max(w / img.width, h / img.height);
         const dw = img.width * scale;
         const dh = img.height * scale;
-        ctx.drawImage(img, -dw / 2, -dh / 2, dw, dh);
+        const ox = (w - dw) / 2;
+        const oy = (h - dh) / 2;
 
-        // Subtle audio-reactive jaw/mouth articulation shimmer when speaking
-        if (state.speaking && level.open > 0.06) {
-          const mx = 0;
-          const my = h * 0.14;
-          const rx = w * (0.042 + level.wide * 0.025);
-          const ry = h * (0.012 + level.open * 0.032);
-          ctx.fillStyle = 'rgba(10, 14, 24, ' + (0.28 + level.open * 0.42).toFixed(2) + ')';
+        ctx.save();
+        ctx.translate(w / 2 + swayX, h / 2 + swayY - (state.speaking ? level.open * 1.6 : 0));
+        ctx.scale(breath, breath);
+        ctx.translate(-w / 2, -h / 2);
+        ctx.drawImage(img, ox, oy, dw, dh);
+
+        // Shift real painted eye pixels + smooth curved eyelid blink when faceAnchors eyes are configured
+        const eyes = anchors.eyes || [
+          { cx: w * 0.43, cy: h * 0.42, rx: w * 0.032, ry: h * 0.022 },
+          { cx: w * 0.57, cy: h * 0.42, rx: w * 0.032, ry: h * 0.022 },
+        ];
+        const lidColor = anchors.lidColor || '#cfc9ba';
+        eyes.forEach((eye, idx) => {
+          const factor = idx === 1 ? 0.88 : 1.0;
+          const gx = state.gazeX * factor;
+          const gy = state.gazeY * factor;
+          ctx.save();
           ctx.beginPath();
-          ctx.ellipse(mx, my, rx, ry, 0, 0, Math.PI * 2);
+          ctx.moveTo(eye.cx - eye.rx, eye.cy);
+          ctx.quadraticCurveTo(eye.cx, eye.cy - eye.ry * 1.42, eye.cx + eye.rx, eye.cy);
+          ctx.quadraticCurveTo(eye.cx, eye.cy + eye.ry * 1.22, eye.cx - eye.rx, eye.cy);
+          ctx.closePath();
+          ctx.clip();
+          if (Math.abs(gx) > 0.05 || Math.abs(gy) > 0.05) {
+            ctx.fillStyle = '#18242e';
+            ctx.fillRect(eye.cx - eye.rx - 2, eye.cy - eye.ry - 2, eye.rx * 2 + 4, eye.ry * 2 + 4);
+            const pad = 4;
+            const sx = (eye.cx - eye.rx - pad - ox) / scale;
+            const sy = (eye.cy - eye.ry - pad - oy) / scale;
+            const sw = ((eye.rx + pad) * 2) / scale;
+            const sh = ((eye.ry + pad) * 2) / scale;
+            ctx.drawImage(img, sx, sy, sw, sh, eye.cx - eye.rx - pad + gx, eye.cy - eye.ry - pad + gy, (eye.rx + pad) * 2, (eye.ry + pad) * 2);
+          }
+          if (blinkAmt > 0.02) {
+            const topY = eye.cy - eye.ry * 1.45;
+            const lidBottom = topY + blinkAmt * (eye.ry * 2.8);
+            const lidGrad = ctx.createLinearGradient(0, topY, 0, lidBottom);
+            lidGrad.addColorStop(0, lidColor);
+            lidGrad.addColorStop(0.84, lidColor);
+            lidGrad.addColorStop(1, '#262428');
+            ctx.fillStyle = lidGrad;
+            ctx.fillRect(eye.cx - eye.rx - 2, topY, eye.rx * 2 + 4, Math.max(0, lidBottom - topY));
+          }
+          ctx.restore();
+        });
+
+        // Jaw-slice + contoured anatomical mouth lip-sync when speaking
+        const mouth = anchors.mouth || { cx: w * 0.5, cy: h * 0.62, halfW: w * 0.05 };
+        if (state.speaking && level.open > 0.04) {
+          const drop = level.open * 13.0;
+          const mw = mouth.halfW * (0.72 + level.wide * 0.34);
+          ctx.save();
+          ctx.beginPath();
+          ctx.ellipse(mouth.cx, mouth.cy + 18 + drop * 0.5, 34, 22, 0, 0, Math.PI * 2);
+          ctx.clip();
+          const jsx = (mouth.cx - 34 - ox) / scale;
+          const jsy = (mouth.cy + 1 - oy) / scale;
+          ctx.drawImage(img, jsx, jsy, 68 / scale, 38 / scale, mouth.cx - 34, mouth.cy + 1 + drop * 0.65, 68, 38);
+          ctx.restore();
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(mouth.cx - mw, mouth.cy);
+          ctx.quadraticCurveTo(mouth.cx, mouth.cy - 2.0 - level.open * 1.8, mouth.cx + mw, mouth.cy);
+          ctx.quadraticCurveTo(mouth.cx, mouth.cy + 2.8 + drop * 1.05, mouth.cx - mw, mouth.cy);
+          ctx.closePath();
+          const mGrad = ctx.createLinearGradient(0, mouth.cy - 3, 0, mouth.cy + drop + 4);
+          mGrad.addColorStop(0, '#121016');
+          mGrad.addColorStop(0.55, '#251c22');
+          mGrad.addColorStop(1, '#1a151c');
+          ctx.fillStyle = mGrad;
           ctx.fill();
+          if (level.open > 0.35) {
+            ctx.fillStyle = 'rgba(232, 228, 218, ' + Math.min(0.6, (level.open - 0.3) * 0.85).toFixed(2) + ')';
+            ctx.beginPath();
+            ctx.ellipse(mouth.cx, mouth.cy + 1.5, mw * 0.52, Math.min(3.2, level.open * 3.8), 0, 0, Math.PI);
+            ctx.fill();
+          }
+          ctx.strokeStyle = 'rgba(138, 126, 114, 0.72)';
+          ctx.lineWidth = 1.3;
+          ctx.stroke();
+          ctx.restore();
         }
         ctx.restore();
       } else {
@@ -450,7 +549,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
   }
 
   const bridge = {
-    version: '0.2.1',
+    version: '0.2.2',
     cfg: state.cfg,
     updateConfig(nextCfg) {
       Object.assign(state.cfg, nextCfg || {});
@@ -546,7 +645,22 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
         return Object.assign(res, { cameraOn: state.cameraOn });
       }
       if (name === 'toggle_captions') {
-        return clickButtonByLabel(['Turn on captions', 'Turn off captions', 'captions']);
+        const direct = clickButtonByLabel(['^Turn on captions$', '^Turn off captions$']);
+        if (direct.clicked) return direct;
+        const menu = clickButtonByLabel(['Captions and translation', 'captions']);
+        if (menu.clicked) {
+          setTimeout(() => clickButtonByLabel(['^Turn on captions$', 'Turn on captions']), 450);
+        }
+        return menu;
+      }
+      if (name === 'admit_guests') {
+        const direct = clickButtonByLabel(['^Admit$', '^Admit all$', '^Admit ']);
+        if (direct.clicked) return direct;
+        const drawer = clickButtonByLabel(['guest waiting', 'waiting to join']);
+        if (drawer.clicked) {
+          setTimeout(() => clickButtonByLabel(['^Admit$', '^Admit all$', '^Admit ']), 500);
+        }
+        return drawer;
       }
       if (name === 'react') {
         clickButtonByLabel(['Send a reaction', 'Reactions']);

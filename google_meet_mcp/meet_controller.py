@@ -582,7 +582,7 @@ class MeetController:
             raise KeyError(f"Unknown session_id: {session_id}")
         pol = self._policy()
         act = str(action or "").strip().lower()
-        valid = {"raise_hand", "lower_hand", "mute", "unmute", "camera_on", "camera_off", "react", "stop_speaking", "toggle_captions"}
+        valid = {"raise_hand", "lower_hand", "mute", "unmute", "camera_on", "camera_off", "react", "stop_speaking", "toggle_captions", "admit_guests"}
         if act not in valid:
             raise ValueError(f"Unknown action '{act}'. Valid: {', '.join(sorted(valid))}")
         if act in ("raise_hand", "lower_hand", "react") and not pol.allow_reactions_and_hand_raise:
