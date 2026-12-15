@@ -25,7 +25,7 @@ from typing import Any
 
 MEET_BRIDGE_BOOTSTRAP_JS = r"""
 (function(cfg) {
-  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.2.2') {
+  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.3.0') {
     window.__roshiMeetBridge.updateConfig(cfg);
     return { installed: true, reused: true, sessionId: window.__roshiMeetBridge.cfg.sessionId };
   }
@@ -40,19 +40,20 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       avatarDataUri: '',
       width: 480,
       height: 360,
-      fps: 20,
+      fps: 24,
       aiDisclosure: true,
       canvasTextBadges: false,
       bargeInAutoMute: true,
       participationMode: 'whisper_approval',
       faceAnchors: null,
+      videoTier: 'tier1_no_gpu',
     }, cfg || {}),
     handRaised: false,
     speaking: false,
     thinking: false,
     muted: true,
     cameraOn: true,
-    tier: 'tier1_portrait_viseme',
+    tier: (cfg && cfg.videoTier) || 'tier1_no_gpu',
     captions: [],
     seenCaptionKeys: new Set(),
     activeExternalSpeakers: [],
@@ -66,6 +67,21 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
     speechStartMs: 0,
     externalFrameImg: null,
     externalFrameUntilMs: 0,
+    // Tier 2 / Tier 3 15-pose LivePortrait 3D Neural Rig state
+    rigMeta: null,
+    rigImages: {},
+    rigLoadedCount: 0,
+    rigReady: false,
+    rigIdleFrom: 'neutral',
+    rigIdleTo: 'neutral',
+    rigIdleStartMs: Date.now(),
+    rigIdleDurMs: 1200,
+    rigNextIdleMs: Date.now() + 2400,
+    rigCurViseme: 'vis_sil',
+    rigPrevViseme: 'vis_sil',
+    rigVisMix: 1.0,
+    rigMaskCanvas: null,
+    rigMaskCtx: null,
     canvas: null,
     ctx: null,
     avatarImg: null,
@@ -127,23 +143,181 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
   }
 
   function currentMouthLevel(nowMs) {
-    if (!state.speaking) return { open: 0, wide: 0.25, energy: 0 };
+    if (!state.speaking) return { open: 0, wide: 0.25, energy: 0, viseme: 'SIL' };
     if (state.visemeTimeline && state.visemeTimeline.frames && state.visemeTimeline.frames.length) {
       const elapsedSec = Math.max(0, (nowMs - state.speechStartMs) / 1000.0);
       const fps = state.visemeTimeline.fps || 20;
       const idx = Math.min(state.visemeTimeline.frames.length - 1, Math.floor(elapsedSec * fps));
       const f = state.visemeTimeline.frames[idx];
-      if (f) return { open: f.open || 0, wide: f.wide || 0.35, energy: f.energy || 0 };
+      if (f) return { open: f.open || 0, wide: f.wide || 0.35, energy: f.energy || 0, viseme: f.viseme || 'AA' };
     }
     if (state.analyser && state.freqData) {
       state.analyser.getByteFrequencyData(state.freqData);
       let sum = 0;
       for (let i = 2; i < 36 && i < state.freqData.length; i++) sum += state.freqData[i];
       const norm = Math.min(1.0, (sum / 34) / 145.0);
-      return { open: norm < 0.07 ? 0 : norm, wide: 0.35 + norm * 0.4, energy: norm };
+      const vis = norm < 0.07 ? 'SIL' : (norm > 0.6 ? 'AA' : (norm > 0.32 ? 'OH' : 'MM'));
+      return { open: norm < 0.07 ? 0 : norm, wide: 0.35 + norm * 0.4, energy: norm, viseme: vis };
     }
     const wave = 0.25 + 0.35 * Math.abs(Math.sin(nowMs / 95));
-    return { open: wave, wide: 0.45, energy: wave };
+    return { open: wave, wide: 0.45, energy: wave, viseme: wave > 0.45 ? 'AA' : 'OH' };
+  }
+
+  function ensureRigMaskCanvas(w, h) {
+    if (!state.rigMaskCanvas || state.rigMaskCanvas.width !== w || state.rigMaskCanvas.height !== h) {
+      const mc = document.createElement('canvas');
+      mc.width = w;
+      mc.height = h;
+      state.rigMaskCanvas = mc;
+      state.rigMaskCtx = mc.getContext('2d');
+    }
+    return state.rigMaskCtx;
+  }
+
+  function selectTargetVisemeKey(level) {
+    if (!state.speaking || level.energy < 0.06 || level.open < 0.05) return 'vis_sil';
+    const v = String(level.viseme || '').toUpperCase();
+    if (v === 'EE' && state.rigImages.vis_ee) return 'vis_ee';
+    if (v === 'MM' && state.rigImages.vis_mm) return 'vis_mm';
+    if (level.open >= 0.64 && state.rigImages.vis_aa_wide) return 'vis_aa_wide';
+    if (level.open >= 0.38 && state.rigImages.vis_aa_mid) return 'vis_aa_mid';
+    if ((v === 'OH' || level.open >= 0.18) && state.rigImages.vis_oh) return 'vis_oh';
+    return state.rigImages.vis_mm ? 'vis_mm' : 'vis_sil';
+  }
+
+  function drawFeatheredMouthRegion(ctx, visImg, w, h, alpha) {
+    if (!visImg || alpha <= 0.01) return;
+    const mctx = ensureRigMaskCanvas(w, h);
+    const mm = (state.rigMeta && state.rigMeta.mouth_mask) || { cx: w * 0.5, cy: h * 0.64, rx: w * 0.16, ry: h * 0.17 };
+    mctx.clearRect(0, 0, w, h);
+    mctx.globalCompositeOperation = 'source-over';
+    mctx.globalAlpha = 1.0;
+    mctx.drawImage(visImg, 0, 0, w, h);
+    // Soft feathered elliptical mask around the exact animated lower-face/jaw/mouth region
+    mctx.globalCompositeOperation = 'destination-in';
+    const maxR = Math.max(mm.rx, mm.ry, 40);
+    mctx.save();
+    mctx.translate(mm.cx, mm.cy);
+    mctx.scale(mm.rx / maxR, mm.ry / maxR);
+    const grad = mctx.createRadialGradient(0, 0, maxR * 0.42, 0, 0, maxR * 1.15);
+    grad.addColorStop(0.0, 'rgba(255,255,255,1)');
+    grad.addColorStop(0.68, 'rgba(255,255,255,0.92)');
+    grad.addColorStop(1.0, 'rgba(255,255,255,0)');
+    mctx.fillStyle = grad;
+    mctx.beginPath();
+    mctx.arc(0, 0, maxR * 1.18, 0, Math.PI * 2);
+    mctx.fill();
+    mctx.restore();
+    mctx.globalCompositeOperation = 'source-over';
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.drawImage(state.rigMaskCanvas, 0, 0, w, h);
+    ctx.restore();
+  }
+
+  function renderNeuralRigFrame(ctx, w, h, now) {
+    const imgs = state.rigImages;
+    const neutral = imgs.neutral;
+    if (!neutral) return false;
+    const level = currentMouthLevel(now);
+
+    // 1. Natural attentive idle micro-pose transitions (calm gaze + subtle listening nods/tilts)
+    if (state.speaking) {
+      // Gently return toward direct eye-contact pose while speaking so neural mouth stays 100% locked
+      if (state.rigIdleTo !== 'neutral') {
+        state.rigIdleFrom = state.rigIdleTo;
+        state.rigIdleTo = 'neutral';
+        state.rigIdleStartMs = now;
+        state.rigIdleDurMs = 380;
+      }
+    } else if (now >= state.rigNextIdleMs) {
+      const pool = ['neutral', 'neutral', 'gaze_left', 'gaze_right', 'gaze_up', 'nod_down', 'tilt_left', 'tilt_right']
+        .filter(k => imgs[k]);
+      const pick = pool[Math.floor(Math.random() * pool.length)] || 'neutral';
+      state.rigIdleFrom = state.rigIdleTo;
+      state.rigIdleTo = pick;
+      state.rigIdleStartMs = now;
+      state.rigIdleDurMs = 750 + Math.floor(Math.random() * 450);
+      state.rigNextIdleMs = now + 2400 + Math.floor(Math.random() * 2600);
+    }
+
+    const rawT = Math.max(0, Math.min(1, (now - state.rigIdleStartMs) / Math.max(120, state.rigIdleDurMs)));
+    const easeT = rawT * rawT * (3 - 2 * rawT);
+
+    // Subtle organic breathing micro-scale (keeps frame alive even during pauses)
+    const breath = 1.0 + Math.sin(now / 2300) * 0.005 + (state.speaking ? level.energy * 0.009 : 0);
+    const speakNodY = state.speaking ? Math.sin(now / 260) * level.energy * 1.8 : 0;
+
+    ctx.save();
+    ctx.translate(w / 2, h / 2 + speakNodY);
+    ctx.scale(breath, breath);
+    ctx.translate(-w / 2, -h / 2);
+
+    const fromImg = imgs[state.rigIdleFrom] || neutral;
+    const toImg = imgs[state.rigIdleTo] || neutral;
+    ctx.globalAlpha = 1.0;
+    ctx.drawImage(fromImg, 0, 0, w, h);
+    if (toImg !== fromImg && easeT > 0.005) {
+      ctx.globalAlpha = easeT;
+      ctx.drawImage(toImg, 0, 0, w, h);
+      ctx.globalAlpha = 1.0;
+    }
+
+    // 2. Smooth 3-stage 3D neural eyelid blink (neutral -> blink_half -> blink_closed -> blink_half -> neutral)
+    if (now >= state.nextBlinkMs) {
+      state.blinkStartMs = now;
+      state.nextBlinkMs = now + 3200 + Math.floor(Math.random() * 3400);
+    }
+    const bElapsed = state.blinkStartMs ? (now - state.blinkStartMs) : 9999;
+    if (bElapsed >= 0 && bElapsed < 195 && imgs.blink_closed) {
+      const phase = Math.sin((bElapsed / 195.0) * Math.PI); // 0 -> 1 -> 0
+      if (phase < 0.55 && imgs.blink_half) {
+        ctx.globalAlpha = Math.min(1, phase / 0.55);
+        ctx.drawImage(imgs.blink_half, 0, 0, w, h);
+      } else {
+        if (imgs.blink_half) {
+          ctx.globalAlpha = 1.0;
+          ctx.drawImage(imgs.blink_half, 0, 0, w, h);
+        }
+        ctx.globalAlpha = Math.max(0, Math.min(1, (phase - 0.35) / 0.65));
+        ctx.drawImage(imgs.blink_closed, 0, 0, w, h);
+      }
+      ctx.globalAlpha = 1.0;
+    }
+
+    // 3. Real-time 24 FPS 3D neural viseme lip-sync (feathered lower-face blend, silky smooth!)
+    const targetVis = selectTargetVisemeKey(level);
+    if (targetVis !== state.rigCurViseme) {
+      state.rigPrevViseme = state.rigCurViseme;
+      state.rigCurViseme = targetVis;
+      state.rigVisMix = 0.0;
+    }
+    state.rigVisMix = Math.min(1.0, state.rigVisMix + 0.38);
+
+    if (state.speaking || state.rigCurViseme !== 'vis_sil' || state.rigVisMix < 1.0) {
+      const prevImg = imgs[state.rigPrevViseme];
+      const curImg = imgs[state.rigCurViseme];
+      if (prevImg && state.rigPrevViseme !== 'vis_sil' && state.rigVisMix < 0.99) {
+        drawFeatheredMouthRegion(ctx, prevImg, w, h, 1.0 - state.rigVisMix);
+      }
+      if (curImg && state.rigCurViseme !== 'vis_sil') {
+        drawFeatheredMouthRegion(ctx, curImg, w, h, state.rigVisMix);
+      }
+    }
+    ctx.restore();
+
+    // Subtle speaking aura border when talking
+    const accent = state.cfg.accentColor || '#38bdf8';
+    if (state.speaking || level.energy > 0.06) {
+      ctx.save();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 3 + level.energy * 4;
+      ctx.globalAlpha = 0.42 + level.energy * 0.38;
+      ctx.strokeRect(2, 2, w - 4, h - 4);
+      ctx.restore();
+    }
+    return true;
   }
 
   function renderFrame() {
@@ -152,9 +326,11 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
     const h = state.canvas.height;
     const now = Date.now();
 
-    // If Tier 2 neural lip-sync pushed a live frame recently, draw it directly
+    // Tier 3 direct neural frame push OR Tier 2/3 LivePortrait 3D Neural Rig (24 FPS!)
     if (state.externalFrameImg && now <= state.externalFrameUntilMs) {
       ctx.drawImage(state.externalFrameImg, 0, 0, w, h);
+    } else if (state.rigReady && renderNeuralRigFrame(ctx, w, h, now)) {
+      // Rendered via Tier 2 / Tier 3 LivePortrait 3D Neural Rig!
     } else {
       // Background dark sanctuary gradient
       const bg = ctx.createRadialGradient(w * 0.5, h * 0.38, 20, w * 0.5, h * 0.5, w * 0.72);
@@ -507,7 +683,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
   }
 
   function harvestCaptions() {
-    const nodes = document.querySelectorAll('[aria-live="polite"], [aria-live="assertive"], [jsname="tgaKEf"], .a4cQT');
+    const nodes = document.querySelectorAll('[role="region"][aria-label*="Caption" i], [aria-live="polite"], [aria-live="assertive"], [jsname="tgaKEf"], .a4cQT');
     const found = [];
     nodes.forEach((node) => {
       const txt = (node.innerText || '').trim();
@@ -549,15 +725,54 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
   }
 
   const bridge = {
-    version: '0.2.2',
+    version: '0.3.0',
     cfg: state.cfg,
     updateConfig(nextCfg) {
       Object.assign(state.cfg, nextCfg || {});
       if (nextCfg && typeof nextCfg.avatarDataUri === 'string') {
         loadAvatarImage(nextCfg.avatarDataUri);
       }
+      if (nextCfg && typeof nextCfg.videoTier === 'string') {
+        state.tier = nextCfg.videoTier;
+      }
       updateOverlayStatus();
       return { ok: true };
+    },
+    loadNeuralRigMeta(meta) {
+      state.rigMeta = meta || null;
+      state.rigImages = {};
+      state.rigLoadedCount = 0;
+      state.rigReady = false;
+      if (meta && meta.tier) state.tier = meta.tier;
+      return { ok: true, tier: state.tier };
+    },
+    loadNeuralRigFrames(framesMap) {
+      const entries = Object.entries(framesMap || {});
+      entries.forEach(([name, b64]) => {
+        if (!b64) return;
+        const img = new Image();
+        img.onload = () => {
+          state.rigImages[name] = img;
+          state.rigLoadedCount = Object.keys(state.rigImages).length;
+          if (state.rigImages.neutral && state.rigImages.blink_closed) {
+            state.rigReady = true;
+            if (!state.tier || state.tier === 'tier1_no_gpu') {
+              state.tier = (state.rigMeta && state.rigMeta.tier) || 'tier2_igpu_npu';
+            }
+          }
+        };
+        img.src = 'data:image/jpeg;base64,' + b64;
+      });
+      return { queued: entries.length, loadedNow: Object.keys(state.rigImages).length, rigReady: state.rigReady };
+    },
+    getRigStatus() {
+      return {
+        tier: state.tier,
+        rigReady: state.rigReady,
+        rigLoadedCount: Object.keys(state.rigImages).length,
+        rigFrames: Object.keys(state.rigImages),
+        mouthMask: state.rigMeta ? state.rigMeta.mouth_mask : null,
+      };
     },
     async playAudioBase64(b64, mimeType, visemeTimeline) {
       const ctx = ensureAudioGraph();
@@ -600,7 +815,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       img.onload = () => {
         state.externalFrameImg = img;
         state.externalFrameUntilMs = Date.now() + (ttlMs || 350);
-        state.tier = 'tier2_neural_lipsync';
+        state.tier = 'tier3_discrete_gpu';
       };
       img.src = 'data:image/jpeg;base64,' + jpegB64;
       return { accepted: true };

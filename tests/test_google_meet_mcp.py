@@ -173,12 +173,27 @@ def test_lipsync_viseme_avatar_and_tier_fallback(tmp_path: Path):
     assert data_uri.startswith("data:image/")
 
     tier = resolve_effective_video_tier(requested_mode="auto", cache_dir=tmp_path / "empty_lipsync")
-    assert tier["tier"] == "tier1_portrait_viseme"
+    assert tier["tier"] == "tier1_no_gpu"
     assert "Tier 1" in tier["fallback_reason"]
+
+    explicit_t1 = resolve_effective_video_tier(requested_mode="no_gpu", cache_dir=tmp_path / "empty_lipsync")
+    assert explicit_t1["tier"] == "tier1_no_gpu"
+    assert explicit_t1["device"] == "canvas2d"
+
+    explicit_t2 = resolve_effective_video_tier(requested_mode="igpu_npu", cache_dir=tmp_path / "empty_lipsync")
+    assert explicit_t2["tier"] == "tier1_no_gpu"
+    assert "Tier 2" in explicit_t2["fallback_reason"]
+
+    setup_preview_lp = setup_tier2_lipsync_backend(backend="liveportrait_onnx", dry_run=True, cache_dir=tmp_path / "empty_lipsync")
+    assert setup_preview_lp["dry_run"] is True
+    assert setup_preview_lp["plan"]["backend"] == "liveportrait_onnx"
+    assert setup_preview_lp["plan"]["tier"] == "tier2_igpu_npu"
+    assert setup_preview_lp["plan"]["estimated_vram_mb"] == 0
 
     setup_preview = setup_tier2_lipsync_backend(backend="musetalk", dry_run=True, cache_dir=tmp_path / "empty_lipsync")
     assert setup_preview["dry_run"] is True
     assert setup_preview["plan"]["backend"] == "musetalk"
+    assert setup_preview["plan"]["tier"] == "tier3_discrete_gpu"
 
 
 def test_vault_fts5_and_sha256_export(tmp_path: Path):
@@ -247,6 +262,8 @@ def test_controller_dry_run_safety_gates(tmp_path: Path):
     js = build_bootstrap_call_js({"sessionId": sid, "displayName": "Alpha (AI)"})
     assert "__roshiMeetBridge" in js
     assert "getUserMedia" in js
+    assert "loadNeuralRigFrames" in js
+    assert "renderNeuralRigFrame" in js
 
 
 def test_hosting_and_dashboard_http(tmp_path: Path):

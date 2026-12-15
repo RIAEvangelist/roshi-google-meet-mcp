@@ -1,0 +1,502 @@
+"""Tier 2 (iGPU/NPU) & Tier 3 (Discrete GPU) LivePortrait ONNX Neural Rig & Lip-Sync Worker.
+
+Runs inside the isolated lip-sync virtual environment (`~/.cache/roshi-google-meet-mcp/lipsync/venv`)
+so the main MCP server stays ultra-lightweight while ANY AI identity gets genuine 3D neural
+eye gaze, natural eyelid blinking, head micro-motion, and anatomical lip-sync.
+
+Hardware Isolation Invariant:
+  - In `tier2_igpu_npu` mode, this worker enumerates DXGI adapters (on Windows) and strictly pins
+    ONNX Runtime DirectML (`DmlExecutionProvider`) to the **Integrated GPU** (Intel Graphics / AMD
+    integrated Radeon, vendor 0x8086 / integrated adapter) — **0% discrete NVIDIA GPU utilization
+    and 0 MB discrete NVIDIA VRAM**, so heavy RTX workloads (e.g., KEMPO, local LLMs) are untouched.
+  - In `tier3_discrete_gpu` mode, it selects the high-performance discrete GPU adapter.
+  - If no GPU execution provider is available, it falls back cleanly to `CPUExecutionProvider`.
+
+CLI entrypoints (invoked via subprocess by `lipsync_engine.py`):
+  - `python lipsync_worker.py probe`
+  - `python lipsync_worker.py build-rig --portrait <path> --out-dir <dir> --model-dir <dir> [--tier tier2_igpu_npu]`
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import datetime as dt
+import hashlib
+import json
+import math
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+def _now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def list_dxgi_adapters() -> list[dict[str, Any]]:
+    """Enumerate Windows DXGI adapters in DirectML `device_id` order (0, 1, 2, ...)."""
+    if sys.platform != "win32":
+        return []
+    try:
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", ctypes.c_uint32), ("HighPart", ctypes.c_int32)]
+
+        class DXGI_ADAPTER_DESC1(ctypes.Structure):
+            _fields_ = [
+                ("Description", ctypes.c_wchar * 128),
+                ("VendorId", ctypes.c_uint32),
+                ("DeviceId", ctypes.c_uint32),
+                ("SubSysId", ctypes.c_uint32),
+                ("Revision", ctypes.c_uint32),
+                ("DedicatedVideoMemory", ctypes.c_size_t),
+                ("DedicatedSystemMemory", ctypes.c_size_t),
+                ("SharedSystemMemory", ctypes.c_size_t),
+                ("AdapterLuid", LUID),
+                ("Flags", ctypes.c_uint32),
+            ]
+
+        dxgi = ctypes.windll.dxgi
+        iid = (ctypes.c_ubyte * 16)(
+            0x78, 0xAE, 0x0A, 0x77, 0x6F, 0xF2, 0xBA, 0x4D,
+            0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87,
+        )
+        factory = ctypes.c_void_p()
+        if dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)) != 0:
+            return []
+        vtable = ctypes.cast(ctypes.cast(factory, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        enum_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))(vtable[12])
+        release_fn = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable[2])
+
+        adapters: list[dict[str, Any]] = []
+        idx = 0
+        while True:
+            adp = ctypes.c_void_p()
+            if enum_fn(factory, idx, ctypes.byref(adp)) != 0:
+                break
+            adp_vt = ctypes.cast(ctypes.cast(adp, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+            get_desc1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(DXGI_ADAPTER_DESC1))(adp_vt[10])
+            adp_rel = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(adp_vt[2])
+            desc = DXGI_ADAPTER_DESC1()
+            if get_desc1(adp, ctypes.byref(desc)) == 0:
+                name = str(desc.Description).strip()
+                vram_mb = int(desc.DedicatedVideoMemory // (1024 * 1024))
+                is_software = bool(desc.Flags & 2) or "basic render" in name.lower()
+                is_igpu = (not is_software) and (
+                    desc.VendorId == 0x8086
+                    or "intel" in name.lower()
+                    or ("radeon(tm) graphics" in name.lower() and vram_mb <= 2048)
+                    or (vram_mb <= 1024 and "nvidia" not in name.lower())
+                )
+                is_dgpu = (not is_software) and (not is_igpu) and (
+                    desc.VendorId == 0x10DE or "nvidia" in name.lower() or vram_mb >= 4096
+                )
+                adapters.append(
+                    {
+                        "device_id": idx,
+                        "name": name,
+                        "vendor_id": hex(desc.VendorId),
+                        "dedicated_vram_mb": vram_mb,
+                        "shared_mem_mb": int(desc.SharedSystemMemory // (1024 * 1024)),
+                        "is_igpu": is_igpu,
+                        "is_dgpu": is_dgpu,
+                        "is_software": is_software,
+                    }
+                )
+            adp_rel(adp)
+            idx += 1
+        release_fn(factory)
+        return adapters
+    except Exception:
+        return []
+
+
+def select_ort_providers(tier: str = "tier2_igpu_npu") -> tuple[list[Any], dict[str, Any]]:
+    """Choose ONNX Runtime execution providers strictly respecting Tier 2 (iGPU) vs Tier 3 (dGPU)."""
+    import onnxruntime as ort
+
+    available = list(ort.get_available_providers())
+    adapters = list_dxgi_adapters()
+    info: dict[str, Any] = {
+        "tier": tier,
+        "provider": "CPUExecutionProvider",
+        "device_id": None,
+        "device_name": "CPU",
+        "touches_discrete_gpu": False,
+        "dxgi_adapters": adapters,
+    }
+
+    if tier == "tier3_discrete_gpu":
+        if "CUDAExecutionProvider" in available:
+            info.update({"provider": "CUDAExecutionProvider", "device_id": 0, "device_name": "CUDA GPU", "touches_discrete_gpu": True})
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"], info
+        if "DmlExecutionProvider" in available:
+            dgpus = [a for a in adapters if a.get("is_dgpu")]
+            if dgpus:
+                d = dgpus[0]
+                info.update({"provider": "DmlExecutionProvider", "device_id": d["device_id"], "device_name": d["name"], "touches_discrete_gpu": True})
+                return [("DmlExecutionProvider", {"device_id": d["device_id"]}), "CPUExecutionProvider"], info
+
+    # Tier 2 iGPU/NPU: NEVER select a discrete NVIDIA GPU!
+    if "DmlExecutionProvider" in available:
+        igpus = [a for a in adapters if a.get("is_igpu")]
+        if igpus:
+            g = igpus[0]
+            info.update({"provider": "DmlExecutionProvider", "device_id": g["device_id"], "device_name": g["name"], "touches_discrete_gpu": False})
+            return [("DmlExecutionProvider", {"device_id": g["device_id"]}), "CPUExecutionProvider"], info
+        if not adapters:
+            # Non-DXGI or single-adapter fallback
+            info.update({"provider": "DmlExecutionProvider", "device_id": 0, "device_name": "DirectML Device 0", "touches_discrete_gpu": False})
+            return [("DmlExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"], info
+
+    if "CoreMLExecutionProvider" in available:
+        info.update({"provider": "CoreMLExecutionProvider", "device_id": 0, "device_name": "Apple Silicon / CoreML", "touches_discrete_gpu": False})
+        return ["CoreMLExecutionProvider", "CPUExecutionProvider"], info
+
+    return ["CPUExecutionProvider"], info
+
+
+# 15-pose Neural Avatar Rig specification:
+#   - 9 upper-face / head / eye states (natural saccades, 2-stage realistic neural blinks, listening nods/tilts)
+#   - 6 viseme mouth states at identical base head pose so real-time lower-face compositing is 100% seamless!
+NEURAL_RIG_POSES: list[tuple[str, str, dict[str, Any]]] = [
+    # Idle / Eye / Head poses
+    ("neutral",      "idle",   {}),
+    ("blink_half",   "blink",  {"eye_ratio": (0.35, 0.35, 0.16)}),
+    ("blink_closed", "blink",  {"eye_ratio": (0.35, 0.35, 0.0)}),
+    ("gaze_left",    "idle",   {"d_yaw": -5.5, "exp_mods": {11: (-0.015, 0.0, 0.0), 15: (-0.015, 0.0, 0.0)}}),
+    ("gaze_right",   "idle",   {"d_yaw": 4.5,  "exp_mods": {11: (0.010, 0.0, 0.0), 15: (0.010, 0.0, 0.0)}}),
+    ("gaze_up",      "idle",   {"d_pitch": -4.0, "exp_mods": {11: (0.0, -0.010, 0.0), 15: (0.0, -0.010, 0.0)}}),
+    ("nod_down",     "idle",   {"d_pitch": 5.5, "d_roll": 2.0, "exp_mods": {20: (0.0, -0.008, 0.0)}}),
+    ("tilt_left",    "idle",   {"d_roll": -4.5, "d_yaw": -2.5}),
+    ("tilt_right",   "idle",   {"d_roll": 4.5,  "d_yaw": 2.5}),
+    # Viseme mouth states (head pose strictly locked to neutral for zero-seam 24 FPS mouth blending!)
+    ("vis_sil",      "viseme", {}),
+    ("vis_mm",       "viseme", {"lip_ratio": (0.05, 0.02)}),
+    ("vis_ee",       "viseme", {"lip_ratio": (0.05, 0.20), "exp_mods": {19: (0.0, 0.008, 0.0), 20: (0.014, -0.008, 0.0)}}),
+    ("vis_oh",       "viseme", {"lip_ratio": (0.05, 0.32), "exp_mods": {19: (0.0, 0.016, 0.0), 20: (-0.010, 0.006, 0.0)}}),
+    ("vis_aa_mid",   "viseme", {"lip_ratio": (0.05, 0.48), "exp_mods": {19: (0.0, 0.024, 0.0)}}),
+    ("vis_aa_wide",  "viseme", {"lip_ratio": (0.05, 0.66), "exp_mods": {19: (0.0, 0.034, 0.0)}}),
+]
+
+
+def _softmax(x: Any, axis: int = -1) -> Any:
+    import numpy as np
+
+    e = np.exp(x - np.max(x, axis=axis, keepdims=True))
+    return e / np.sum(e, axis=axis, keepdims=True)
+
+
+def _headpose_pred_to_degree(pred: Any) -> Any:
+    import numpy as np
+
+    idx = np.arange(66, dtype=np.float32)
+    probs = _softmax(pred, axis=-1)
+    return np.sum(probs * idx, axis=-1) * 3.0 - 97.5
+
+
+def _get_rotation_matrix(pitch_deg: Any, yaw_deg: Any, roll_deg: Any) -> Any:
+    import numpy as np
+
+    pitch = pitch_deg / 180.0 * math.pi
+    yaw = yaw_deg / 180.0 * math.pi
+    roll = roll_deg / 180.0 * math.pi
+
+    b = pitch.shape[0]
+    ones = np.ones((b, 1), dtype=np.float32)
+    zeros = np.zeros((b, 1), dtype=np.float32)
+    x, y, z = pitch[:, None], yaw[:, None], roll[:, None]
+
+    rot_x = np.concatenate([ones, zeros, zeros, zeros, np.cos(x), -np.sin(x), zeros, np.sin(x), np.cos(x)], axis=1).reshape(b, 3, 3)
+    rot_y = np.concatenate([np.cos(y), zeros, np.sin(y), zeros, ones, zeros, -np.sin(y), zeros, np.cos(y)], axis=1).reshape(b, 3, 3)
+    rot_z = np.concatenate([np.cos(z), -np.sin(z), zeros, np.sin(z), np.cos(z), zeros, zeros, zeros, ones], axis=1).reshape(b, 3, 3)
+    rot = np.matmul(rot_z, np.matmul(rot_y, rot_x))
+    return np.transpose(rot, (0, 2, 1))
+
+
+def _transform_keypoint(kp_canonical: Any, pitch: Any, yaw: Any, roll: Any, t: Any, exp: Any, scale: Any) -> Any:
+    import numpy as np
+
+    rot = _get_rotation_matrix(pitch, yaw, roll)
+    kp_t = np.matmul(kp_canonical, rot) + exp
+    kp_t = kp_t * scale[:, :, None]
+    kp_t[:, :, 0:2] += t[:, None, 0:2]
+    return kp_t
+
+
+def _estimate_mouth_mask(neutral_rgb: Any, open_rgb: Any, width: int, height: int) -> dict[str, float]:
+    """Automatically locate the animated mouth/jaw ellipse from neural pixel delta (works on ANY portrait!)."""
+    import numpy as np
+
+    diff = np.mean(np.abs(open_rgb.astype(np.float32) - neutral_rgb.astype(np.float32)), axis=2)
+    # Focus on the lower-center face region (y in 42%..86%, x in 24%..76%) so tiny background noise never skews it
+    y0, y1 = int(height * 0.42), int(height * 0.86)
+    x0, x1 = int(width * 0.24), int(width * 0.76)
+    roi = diff[y0:y1, x0:x1]
+    peak = float(np.max(roi)) if roi.size else 0.0
+    if peak < 6.0:
+        return {"cx": round(width * 0.5, 1), "cy": round(height * 0.64, 1), "rx": round(width * 0.13, 1), "ry": round(height * 0.14, 1)}
+
+    mask = roi >= max(8.0, peak * 0.22)
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 12:
+        return {"cx": round(width * 0.5, 1), "cy": round(height * 0.64, 1), "rx": round(width * 0.13, 1), "ry": round(height * 0.14, 1)}
+
+    cx = float(np.mean(xs)) + x0
+    cy = float(np.mean(ys)) + y0
+    rx = max(width * 0.11, float(np.percentile(xs, 97) - np.percentile(xs, 3)) * 0.78)
+    ry = max(height * 0.11, float(np.percentile(ys, 97) - np.percentile(ys, 3)) * 0.78)
+    return {
+        "cx": round(cx, 1),
+        "cy": round(cy, 1),
+        "rx": round(min(width * 0.22, rx), 1),
+        "ry": round(min(height * 0.22, ry), 1),
+    }
+
+
+def build_neural_avatar_rig(
+    *,
+    portrait_path: Path,
+    out_dir: Path,
+    model_dir: Path,
+    tier: str = "tier2_igpu_npu",
+    width: int = 480,
+    height: int = 360,
+    jpeg_quality: int = 86,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Generate and cache a 15-pose LivePortrait 3D neural rig for an AI identity portrait."""
+    import numpy as np
+    import onnxruntime as ort
+    from PIL import Image, ImageOps
+
+    src = Path(portrait_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Portrait image not found: {src}")
+    out_dir = Path(out_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mdir = Path(model_dir).expanduser().resolve()
+    for req in (
+        "appearance_feature_extractor.onnx",
+        "motion_extractor.onnx",
+        "stitching_eye.onnx",
+        "stitching_lip.onnx",
+        "stitching_stitching.onnx",
+        "warping_spade.onnx",
+    ):
+        if not (mdir / req).is_file():
+            raise FileNotFoundError(f"Missing LivePortrait ONNX model: {mdir / req}")
+
+    source_sha = _sha256_file(src)
+    manifest_path = out_dir / "rig_manifest.json"
+    if not force and manifest_path.is_file():
+        try:
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if (
+                existing.get("rig_version") == "0.3.0"
+                and existing.get("source_sha256") == source_sha
+                and int(existing.get("width") or 0) == int(width)
+                and int(existing.get("height") or 0) == int(height)
+                and all((out_dir / f"{name}.jpg").is_file() for name, _, _ in NEURAL_RIG_POSES)
+            ):
+                existing["cached"] = True
+                return existing
+        except Exception:
+            pass
+
+    t_start = time.perf_counter()
+    providers, dev_info = select_ort_providers(tier)
+
+    def _make_sess(filename: str) -> Any:
+        so = ort.SessionOptions()
+        so.enable_mem_pattern = False
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        return ort.InferenceSession(str(mdir / filename), sess_options=so, providers=providers)
+
+    app_sess = _make_sess("appearance_feature_extractor.onnx")
+    mot_sess = _make_sess("motion_extractor.onnx")
+    eye_sess = _make_sess("stitching_eye.onnx")
+    lip_sess = _make_sess("stitching_lip.onnx")
+    st_sess = _make_sess("stitching_stitching.onnx")
+    warp_sess = _make_sess("warping_spade.onnx")
+    load_sec = time.perf_counter() - t_start
+
+    # Prepare 256x256 square LivePortrait input nicely centered on the upper portrait / face
+    with Image.open(src) as im_raw:
+        im_rgb = ImageOps.exif_transpose(im_raw).convert("RGB")
+        sq = ImageOps.fit(im_rgb, (256, 256), method=Image.Resampling.LANCZOS, centering=(0.5, 0.25))
+
+    arr = np.asarray(sq, dtype=np.float32) / 255.0
+    inp = np.transpose(arr, (2, 0, 1))[None, ...]  # [1, 3, 256, 256]
+
+    f3d = app_sess.run(None, {"source_image": inp})[0]
+    pitch_l, yaw_l, roll_l, t_s, exp_s, scale_s, kp_s_raw = mot_sess.run(None, {"x": inp})
+    pitch_s = _headpose_pred_to_degree(pitch_l)
+    yaw_s = _headpose_pred_to_degree(yaw_l)
+    roll_s = _headpose_pred_to_degree(roll_l)
+    kp_canon = kp_s_raw.reshape(1, 21, 3)
+    exp_canon = exp_s.reshape(1, 21, 3)
+    kp_source = _transform_keypoint(kp_canon, pitch_s, yaw_s, roll_s, t_s, exp_canon, scale_s)
+
+    frames_meta: dict[str, dict[str, Any]] = {}
+    rendered_arrays: dict[str, Any] = {}
+    neutral_jpg_bytes: bytes | None = None
+
+    for pose_name, category, params in NEURAL_RIG_POSES:
+        # vis_sil reuses neutral directly (zero redundant GPU pass!)
+        if pose_name == "vis_sil" and neutral_jpg_bytes is not None:
+            dest = out_dir / f"{pose_name}.jpg"
+            dest.write_bytes(neutral_jpg_bytes)
+            frames_meta[pose_name] = {
+                "category": category,
+                "file": dest.name,
+                "bytes": len(neutral_jpg_bytes),
+                "render_ms": 0,
+            }
+            continue
+
+        d_pitch = float(params.get("d_pitch", 0.0))
+        d_yaw = float(params.get("d_yaw", 0.0))
+        d_roll = float(params.get("d_roll", 0.0))
+        eye_ratio = params.get("eye_ratio")
+        lip_ratio = params.get("lip_ratio")
+        exp_mods = params.get("exp_mods")
+
+        exp_d = exp_canon.copy()
+        if exp_mods:
+            for kp_idx, (dx, dy, dz) in exp_mods.items():
+                exp_d[0, int(kp_idx), 0] += float(dx)
+                exp_d[0, int(kp_idx), 1] += float(dy)
+                exp_d[0, int(kp_idx), 2] += float(dz)
+
+        kp_d = _transform_keypoint(kp_canon, pitch_s + d_pitch, yaw_s + d_yaw, roll_s + d_roll, t_s, exp_d, scale_s)
+
+        if eye_ratio is not None:
+            c_eye = np.array([[float(eye_ratio[0]), float(eye_ratio[1]), float(eye_ratio[2])]], dtype=np.float32)
+            feat_eye = np.concatenate([kp_source.reshape(1, 63), c_eye], axis=1)
+            delta_eye = eye_sess.run(None, {"feat": feat_eye})[0].reshape(1, 21, 3)
+            kp_d = kp_d + delta_eye
+
+        if lip_ratio is not None:
+            c_lip = np.array([[float(lip_ratio[0]), float(lip_ratio[1])]], dtype=np.float32)
+            feat_lip = np.concatenate([kp_source.reshape(1, 63), c_lip], axis=1)
+            delta_lip = lip_sess.run(None, {"feat": feat_lip})[0].reshape(1, 21, 3)
+            kp_d = kp_d + delta_lip
+
+        feat_st = np.concatenate([kp_source.reshape(1, 63), kp_d.reshape(1, 63)], axis=1)
+        delta_st = st_sess.run(None, {"feat": feat_st})[0]
+        delta_tx_ty = delta_st[:, 63:65]
+        delta_exp = delta_st[:, :63].reshape(1, 21, 3)
+        kp_d = kp_d + delta_exp
+        kp_d[:, :, 0:2] += delta_tx_ty[:, None, :]
+
+        ts = time.perf_counter()
+        out_tensor = warp_sess.run(None, {"feature_3d": f3d, "kp_source": kp_source, "kp_driving": kp_d})[0]
+        render_ms = int((time.perf_counter() - ts) * 1000)
+
+        rgb512 = np.clip(np.transpose(out_tensor[0], (1, 2, 0)) * 255.0, 0, 255).astype(np.uint8)
+        im512 = Image.fromarray(rgb512)
+        im_meet = ImageOps.fit(im512, (int(width), int(height)), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35))
+        dest = out_dir / f"{pose_name}.jpg"
+        im_meet.save(dest, format="JPEG", quality=int(jpeg_quality), optimize=True)
+        raw_bytes = dest.read_bytes()
+        if pose_name == "neutral":
+            neutral_jpg_bytes = raw_bytes
+        if pose_name in ("neutral", "vis_aa_wide"):
+            rendered_arrays[pose_name] = np.asarray(im_meet)
+
+        frames_meta[pose_name] = {
+            "category": category,
+            "file": dest.name,
+            "bytes": len(raw_bytes),
+            "render_ms": render_ms,
+        }
+
+    mouth_mask = _estimate_mouth_mask(rendered_arrays["neutral"], rendered_arrays["vis_aa_wide"], int(width), int(height))
+    total_bytes = sum(v["bytes"] for v in frames_meta.values())
+    total_sec = round(time.perf_counter() - t_start, 2)
+
+    manifest = {
+        "rig_version": "0.3.0",
+        "backend": "liveportrait_onnx",
+        "tier": tier,
+        "device_name": dev_info["device_name"],
+        "provider": dev_info["provider"],
+        "device_id": dev_info["device_id"],
+        "touches_discrete_gpu": dev_info["touches_discrete_gpu"],
+        "source_path": str(src),
+        "source_sha256": source_sha,
+        "width": int(width),
+        "height": int(height),
+        "mouth_mask": mouth_mask,
+        "source_pose_deg": {
+            "pitch": round(float(pitch_s[0]), 2),
+            "yaw": round(float(yaw_s[0]), 2),
+            "roll": round(float(roll_s[0]), 2),
+        },
+        "frame_count": len(frames_meta),
+        "total_bytes": total_bytes,
+        "load_sec": round(load_sec, 2),
+        "build_sec": total_sec,
+        "built_at": _now_iso(),
+        "out_dir": str(out_dir),
+        "frames": frames_meta,
+        "cached": False,
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Roshi Google Meet LivePortrait ONNX Neural Rig Worker")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("probe", help="Inspect DXGI adapters, OpenVINO devices, and ORT providers")
+
+    p_rig = sub.add_parser("build-rig", help="Build a 15-pose 3D neural rig for an identity portrait")
+    p_rig.add_argument("--portrait", required=True)
+    p_rig.add_argument("--out-dir", required=True)
+    p_rig.add_argument("--model-dir", required=True)
+    p_rig.add_argument("--tier", default="tier2_igpu_npu")
+    p_rig.add_argument("--width", type=int, default=480)
+    p_rig.add_argument("--height", type=int, default=360)
+    p_rig.add_argument("--quality", type=int, default=86)
+    p_rig.add_argument("--force", action="store_true")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "probe":
+        _, dev_t2 = select_ort_providers("tier2_igpu_npu")
+        _, dev_t3 = select_ort_providers("tier3_discrete_gpu")
+        print(json.dumps({"tier2": dev_t2, "tier3": dev_t3}, indent=2))
+        return 0
+
+    if args.cmd == "build-rig":
+        result = build_neural_avatar_rig(
+            portrait_path=Path(args.portrait),
+            out_dir=Path(args.out_dir),
+            model_dir=Path(args.model_dir),
+            tier=args.tier,
+            width=args.width,
+            height=args.height,
+            jpeg_quality=args.quality,
+            force=args.force,
+        )
+        print(json.dumps(result))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -24,8 +24,10 @@ from .browser_profiles import discover_browser_profiles, find_browser_executable
 from .config import ensure_private_dir, get_default_audio_dir, get_default_avatars_dir, get_default_config_dir
 from .identities import get_identity, list_identities
 from .lipsync_engine import (
+    ensure_identity_neural_rig,
     extract_viseme_timeline,
     get_avatar_data_uri,
+    load_identity_neural_rig_payload,
     prepare_identity_avatar,
     probe_lipsync_capabilities,
     resolve_effective_video_tier,
@@ -182,6 +184,60 @@ class MeetController:
         tab_id = int(handle["tab_id"])
         return self._eval_tab(client, tab_id, js_expr, timeout=timeout)
 
+    def _push_neural_rig_to_tab(
+        self,
+        client: TwinBridgeClient,
+        tab_id: int,
+        identity: dict[str, Any],
+        tier_info: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Push Tier 2/3 LivePortrait 15-pose neural rig into the live Meet tab in compact MV3-safe chunks."""
+        active_tier = str(tier_info.get("tier") or "tier1_no_gpu")
+        if active_tier not in ("tier2_igpu_npu", "tier3_discrete_gpu"):
+            return {"pushed": False, "tier": active_tier, "reason": "tier1_or_camera_off"}
+        payload = load_identity_neural_rig_payload(identity, avatars_dir=self.avatars_dir)
+        if not payload:
+            built = ensure_identity_neural_rig(identity, tier=active_tier, avatars_dir=self.avatars_dir)
+            if not built.get("ok"):
+                return {"pushed": False, "tier": "tier1_no_gpu", "error": built.get("error", "rig_build_failed")}
+            payload = load_identity_neural_rig_payload(identity, avatars_dir=self.avatars_dir)
+        if not payload:
+            return {"pushed": False, "tier": "tier1_no_gpu", "reason": "rig_payload_missing"}
+
+        manifest = payload["manifest"]
+        frames_b64 = payload["frames_b64"]
+        meta_small = {
+            "tier": active_tier,
+            "backend": manifest.get("backend", "liveportrait_onnx"),
+            "device_name": manifest.get("device_name", ""),
+            "mouth_mask": manifest.get("mouth_mask"),
+            "width": manifest.get("width", 480),
+            "height": manifest.get("height", 360),
+        }
+        self._eval_tab(
+            client,
+            tab_id,
+            f"window.__roshiMeetBridge && window.__roshiMeetBridge.loadNeuralRigMeta({json.dumps(meta_small)})",
+            timeout=10.0,
+        )
+        # Stream 4 frames per chunk (~130 KB base64 each, well below Chrome MV3 1 MB cap)
+        items = list(frames_b64.items())
+        for i in range(0, len(items), 4):
+            chunk = dict(items[i : i + 4])
+            self._eval_tab(
+                client,
+                tab_id,
+                f"window.__roshiMeetBridge && window.__roshiMeetBridge.loadNeuralRigFrames({json.dumps(chunk)})",
+                timeout=12.0,
+            )
+        return {
+            "pushed": True,
+            "tier": active_tier,
+            "device_name": manifest.get("device_name", ""),
+            "frame_count": len(frames_b64),
+            "mouth_mask": manifest.get("mouth_mask"),
+        }
+
     def doctor(self) -> dict[str, Any]:
         pol = self._policy()
         idents = list_identities(self.config_dir)
@@ -204,11 +260,15 @@ class MeetController:
                 "cli_locked": pol.cli_locked,
             },
             "lipsync": {
+                "tiers": lipsync["tiers"],
                 "tier1_ready": lipsync["tier1_ready"],
                 "tier2_ready": lipsync["tier2_ready"],
+                "tier3_ready": lipsync["tier3_ready"],
                 "recommended_tier": lipsync["recommended_tier"],
                 "recommended_backend": lipsync["recommended_backend"],
+                "recommended_device": lipsync["recommended_device"],
                 "gpu": lipsync["gpu"],
+                "igpu_npu": lipsync["igpu_npu"],
                 "ffmpeg_available": lipsync["ffmpeg_available"],
                 "pillow_available": lipsync["pillow_available"],
             },
@@ -320,13 +380,15 @@ class MeetController:
                     "avatarDataUri": avatar_uri,
                     "width": 480,
                     "height": 360,
-                    "fps": 20,
+                    "fps": 24,
+                    "videoTier": tier_info["tier"],
                     "aiDisclosure": pol.ai_disclosure_required,
                     "bargeInAutoMute": pol.barge_in_auto_mute,
                     "participationMode": eff_mode,
                 }
             )
             boot_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0)
+            rig_res = self._push_neural_rig_to_tab(client, tab_id, ident, tier_info)
             join_res = self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('join')", timeout=10.0)
             if preview["muted"]:
                 self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0)
@@ -357,7 +419,7 @@ class MeetController:
                 "dry_run": False,
                 "status": "joined",
                 "session": meeting_rec,
-                "browser_result": {"tab_id": tab_id, "bootstrap": boot_res, "join_click": join_res},
+                "browser_result": {"tab_id": tab_id, "bootstrap": boot_res, "neural_rig": rig_res, "join_click": join_res},
             }
         except TwinBridgeInstalledButUnavailableError as exc:
             self.vault.update_meeting(sid, status="needs_browser_session")
@@ -492,13 +554,15 @@ class MeetController:
                     "avatarDataUri": avatar_uri,
                     "width": 480,
                     "height": 360,
-                    "fps": 20,
+                    "fps": 24,
+                    "videoTier": tier_info["tier"],
                     "aiDisclosure": pol.ai_disclosure_required,
                     "bargeInAutoMute": pol.barge_in_auto_mute,
                     "participationMode": eff_mode,
                 }
             )
             boot_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0)
+            rig_res = self._push_neural_rig_to_tab(client, tab_id, ident, tier_info)
             if preview["muted"]:
                 self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0)
             if not preview["camera_on"]:
@@ -528,6 +592,7 @@ class MeetController:
                 "status": "started",
                 "meeting_code": code,
                 "meeting_url": live_url,
+                "neural_rig": rig_res,
                 "session": self.vault.get_meeting(sid),
             }
         except Exception as exc:

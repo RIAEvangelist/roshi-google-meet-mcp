@@ -33,8 +33,10 @@ from .desktop_app import open_dashboard_window
 from .hosting import disable_intranet, enable_intranet, get_hosting_status, rotate_token
 from .identities import delete_identity, get_identity, list_identities, set_default_identity, upsert_identity
 from .lipsync_engine import (
+    ensure_identity_neural_rig,
     prepare_identity_avatar,
     probe_gpu,
+    probe_igpu_npu,
     probe_lipsync_capabilities,
     resolve_effective_video_tier,
     setup_tier2_lipsync_backend,
@@ -135,13 +137,16 @@ def prepare_avatar(identity_id: str = "", width: int = 480, height: int = 360) -
 @mcp.tool()
 def manage_lipsync_engine(
     action: str = "status",
-    backend: str = "musetalk",
+    backend: str = "liveportrait_onnx",
     video_mode: str = "auto",
+    identity_id: str = "",
+    force: bool = False,
     dry_run: bool = True,
     confirm: bool = False,
 ) -> str:
-    """Inspect GPU/VRAM & Phase 1/Phase 2 lip-sync readiness, resolve effective tier, or install a Tier 2 neural lip-sync backend (`action='status'|'probe_gpu'|'resolve_tier'|'setup_tier2'`).
+    """Inspect 3-tier hardware lip-sync readiness (`tier1_no_gpu`, `tier2_igpu_npu`, `tier3_discrete_gpu`), install backends, or build an AI's 15-pose 3D neural rig.
 
+    Actions: `status` | `probe_gpu` | `probe_igpu_npu` | `resolve_tier` | `setup_tier2` | `build_rig`.
     `setup_tier2` defaults to `dry_run=True` preview; pass `dry_run=False, confirm=True` only when explicitly authorized.
     """
     act = str(action or "status").strip().lower()
@@ -149,11 +154,19 @@ def manage_lipsync_engine(
         return _json(probe_lipsync_capabilities())
     if act == "probe_gpu":
         return _json(probe_gpu())
+    if act == "probe_igpu_npu":
+        return _json(probe_igpu_npu())
     if act == "resolve_tier":
         return _json(resolve_effective_video_tier(requested_mode=video_mode, preferred_backend=backend))
     if act == "setup_tier2":
         return _json(setup_tier2_lipsync_backend(backend=backend, dry_run=dry_run, confirm=confirm))
-    raise ValueError(f"Unknown action '{act}'. Expected: status, probe_gpu, resolve_tier, setup_tier2.")
+    if act == "build_rig":
+        ident = get_identity(identity_id or None)
+        if not ident:
+            raise ValueError("Identity not found. Create an AI identity first with manage_identity.")
+        tier_choice = "tier3_discrete_gpu" if str(video_mode).lower() in ("discrete_gpu", "tier3_discrete_gpu") else "tier2_igpu_npu"
+        return _json(ensure_identity_neural_rig(ident, tier=tier_choice, force=force))
+    raise ValueError(f"Unknown action '{act}'. Expected: status, probe_gpu, probe_igpu_npu, resolve_tier, setup_tier2, build_rig.")
 
 
 @mcp.tool()
@@ -331,7 +344,7 @@ def set_participation_mode(session_id: str, mode: str) -> str:
 
 @mcp.tool()
 def meeting_action(session_id: str, action: str, reaction: str = "") -> str:
-    """Perform a live Google Meet control action: `raise_hand`, `lower_hand`, `mute`, `unmute`, `camera_on`, `camera_off`, `react`, `stop_speaking`, or `toggle_captions`."""
+    """Perform a live Google Meet control action: `raise_hand`, `lower_hand`, `mute`, `unmute`, `camera_on`, `camera_off`, `react`, `stop_speaking`, `toggle_captions`, or `admit_guests`."""
     return _json(_CONTROLLER.meeting_action(session_id, action, reaction=reaction))
 
 

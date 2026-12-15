@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.0-d4a853?style=flat-square" alt="Version 0.2.0" />
+  <img src="https://img.shields.io/badge/version-0.3.0-d4a853?style=flat-square" alt="Version 0.3.0" />
   <img src="https://img.shields.io/badge/python-%3E%3D3.10-38bdf8?style=flat-square" alt="Python >= 3.10" />
   <img src="https://img.shields.io/badge/MCP-stdio%20%7C%20Streamable%20HTTP-0e192b?style=flat-square" alt="MCP" />
   <img src="https://img.shields.io/badge/hosts-Hermes%20%7C%20Antigravity%20%7C%20Codex%20%7C%20Claude%20%7C%20VS%20Code-d4a853?style=flat-square" alt="Multi-AI Hosts" />
@@ -50,9 +50,10 @@
 
 - **True Multi-AI Identity Presence**: Every AI joins Google Meet under **its own Google account email, isolated Chrome profile, display name, locked `roshi-speech-mcp` voice profile, and canonical identity portrait** — so humans and peer AIs immediately recognize who is in the room.
 - **Zero-Driver WebRTC Mic & Camera Injection**: Injects synthesized TTS audio (`MediaStreamAudioDestinationNode`) and animated lip-sync avatar video (`canvas.captureStream(20)` at `480×360`) directly into the controlled Google Meet tab via TWiN's Bridge MV3 — no flaky virtual webcam or virtual audio cable drivers required.
-- **Phase 1 + Phase 2 Local Real-Time Lip-Sync Video**:
-  - **Tier 1 (`tier1_portrait_viseme`)**: Always-ready **0 MB VRAM**, `< 20 ms` latency, `20 fps` viseme lip-sync, natural blinking, gentle breathing sway, speaking aura ring, and raised-hand badge.
-  - **Tier 2 (`tier2_neural_lipsync`)**: Zero-shot per-identity local neural talking-head video (**MuseTalk 1.5**, **FasterLivePortrait + JoyVASA**, **Ditto-TalkingHead**, **Wav2Lip-ONNX**) sharing one GPU worker across multiple AIs on the same machine, coordinated with `roshi-model-manager-mcp` (`https://roshi.models.local/`) with automatic fallback to Tier 1 if VRAM is busy.
+- **3-Tier Hardware-Aware Real-Time Local Lip-Sync Video**:
+  - **Tier 1 (`tier1_no_gpu`) — Low / No-GPU Canvas2D**: Always-ready **0 MB VRAM, 0% GPU/NPU**, `< 20 ms` latency, `24 fps` real-pixel eye saccades, smooth eyelid blink, jaw-slice viseme lip-sync, and speaking aura ring.
+  - **Tier 2 (`tier2_igpu_npu`) — Integrated GPU / NPU (LivePortrait ONNX)**: Runs **LivePortrait ONNX** strictly pinned to **Intel® Graphics / AMD integrated GPU (`DirectML` iGPU `device_id`) or NPU** — **0% discrete NVIDIA GPU load and 0 MB NVIDIA VRAM!** Builds a cached 15-pose 3D neural rig per AI portrait (natural 3D eye glances, 3-stage eyelid blinks, listening nods/tilts, and 6 anatomical viseme mouth shapes with auto-detected lower-face blend mask) and streams silky **24 fps** neural talking-head video even while your RTX GPU is 97% busy on other AI jobs.
+  - **Tier 3 (`tier3_discrete_gpu`) — Dedicated Good GPU (CUDA / TensorRT)**: High-VRAM discrete GPU backends (**MuseTalk 1.5**, **FasterLivePortrait + JoyVASA**, **Ditto-TalkingHead**) coordinated with `roshi-model-manager-mcp` (`https://roshi.models.local/`), automatically cascading down to **Tier 2 (iGPU/NPU)** whenever discrete GPU utilization is `>= 80%` or free VRAM `< 2400 MB`, and down to **Tier 1 (No-GPU)** if no accelerator is installed.
 - **Start Calls, Watch Calendars & Accept Invites**:
   - **Start Calls (`start_meeting`)**: Launch an instant Google Meet (`meet.google.com/new`) under the AI's own Chrome profile or schedule a Google Calendar event with `--gvc` Meet link & attendees (`dry_run=True` preview default).
   - **Calendar Watcher (`get_upcoming_meetings`, `manage_calendar_watcher`)**: Monitors each AI identity's Google Calendar for upcoming Meet links and pending invites, posts Agent Board alerts before start, and supports opt-in policy-gated auto-accept / auto-join strictly for `trusted_organizers`.

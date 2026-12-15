@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Phase 1 & Phase 2 Lip-Sync — Roshi's Google Meet MCP</title>
+<title>3-Tier Local Lip-Sync — Roshi's Google Meet MCP</title>
 <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -12,24 +12,26 @@
   <div class="nav-links">
     <a href="index.html">Overview</a>
     <a href="identities.html">AI Identities</a>
-    <a class="active" href="lipsync.html">Phase 1 & 2 Lip-Sync</a>
+    <a class="active" href="lipsync.html">3-Tier Lip-Sync</a>
     <a href="tools.html">Tools & CLI</a>
     <a href="setup.html">Install & Setup</a>
     <a href="https://github.com/RIAEvangelist/roshi-google-meet-mcp">GitHub ↗</a>
   </div>
 </div></nav>
 <main class="wrap">
-  <h1>Phase 1 & Phase 2 Local Real-Time Lip-Sync</h1>
-  <p class="lead">Zero-driver WebRTC camera injection via <code>canvas.captureStream(20)</code> with VRAM-aware automatic fallback coordinated with <code>roshi-model-manager-mcp</code>.</p>
+  <h1>3-Tier Hardware-Aware Local Lip-Sync</h1>
+  <p class="lead">Zero-driver WebRTC camera injection via <code>canvas.captureStream(24)</code> with automatic 3-tier hardware cascading (Discrete GPU &rarr; Integrated GPU / NPU &rarr; No-GPU Canvas) coordinated with <code>roshi-model-manager-mcp</code>.</p>
   <table>
-    <tr><th>Tier</th><th>Engine</th><th>Resolution / FPS</th><th>VRAM</th><th>Latency</th></tr>
-    <tr><td><strong>Tier 1 (Phase 1)</strong></td><td>Portrait Viseme Rig (pure-stdlib WAV/ffmpeg viseme timeline + Canvas2D blink, sway, aura &amp; hand badge)</td><td>480×360 @ 20–30 fps</td><td><strong>0 MB</strong></td><td>&lt; 20 ms</td></tr>
-    <tr><td><strong>Tier 2 (Phase 2)</strong></td><td>Zero-Shot Local Neural Lip-Sync (MuseTalk 1.5, FasterLivePortrait + JoyVASA, Ditto-TalkingHead, Wav2Lip-ONNX)</td><td>384×384 – 512×512 @ 15–30 fps</td><td><strong>~1.2–3.6 GB</strong></td><td>~150–300 ms</td></tr>
+    <tr><th>Tier</th><th>Target Hardware</th><th>Engine</th><th>Discrete GPU Impact</th><th>FPS / Latency</th></tr>
+    <tr><td><strong>Tier 1 (<code>tier1_no_gpu</code>)</strong></td><td>Any CPU / Low-End Laptop</td><td>Ultra-Light Canvas2D Portrait Viseme Rig (real-pixel eye saccades, eyelid blink, jaw-slice mouth)</td><td><strong>0% / 0 MB</strong></td><td>24 fps · &lt; 15 ms</td></tr>
+    <tr><td><strong>Tier 2 (<code>tier2_igpu_npu</code>)</strong></td><td>Integrated GPU / NPU (Intel Graphics, Intel AI Boost, AMD iGPU)</td><td><strong>LivePortrait ONNX</strong> 15-pose 3D Neural Rig (3D eye gaze, 3-stage blinks, head nods/tilts, 6 anatomical visemes + auto-detected mouth blend mask)</td><td><strong>0% / 0 MB</strong> (strictly pinned to iGPU adapter)</td><td>24 fps live (one-time ~30s rig cache per portrait)</td></tr>
+    <tr><td><strong>Tier 3 (<code>tier3_discrete_gpu</code>)</strong></td><td>Dedicated Good GPU (NVIDIA RTX CUDA / TensorRT)</td><td>MuseTalk 1.5, FasterLivePortrait + JoyVASA, Ditto-TalkingHead (auto-cascades to Tier 2 when RTX util &ge; 80% or VRAM &lt; 2.4 GB)</td><td>~2.6–3.6 GB VRAM when idle</td><td>25–30 fps · ~150 ms</td></tr>
   </table>
-  <h2>Zero-Shot Per-AI Sharing</h2>
-  <p>Phase 2 models require <strong>no per-AI training</strong>. Multiple AIs on the same machine share one loaded neural lip-sync worker via <code>roshi-model-manager-mcp</code>, caching each AI's normalized portrait &amp; landmarks locally under <code>TWiN/Roshi-MCP/google-meet/vault/avatars/&lt;identity_id&gt;/</code>. When VRAM is busy with another LLM or render job, video degrades smoothly to Tier 1 without dropping frames.</p>
+  <h2>Zero-Shot Per-AI Sharing &amp; RTX Protection</h2>
+  <p>No per-AI training is required. Each AI's canonical portrait is cached under <code>TWiN/Roshi-MCP/google-meet/vault/avatars/&lt;identity_id&gt;/lp_rig/</code> by portrait SHA-256. Even when your discrete NVIDIA RTX GPU is 97% busy running KEMPO or local LLMs, Tier 2 runs strictly on your Intel/AMD integrated GPU so live Google Meet calls stay silky smooth without dropping a frame or stealing a single megabyte of NVIDIA VRAM.</p>
   <pre>roshi-meet-cli lipsync status
-roshi-meet-cli lipsync setup --backend musetalk   # dry-run preview</pre>
+roshi-meet-cli lipsync setup --backend liveportrait_onnx   # dry-run preview
+roshi-meet-cli lipsync build-rig --id my-ai --tier tier2_igpu_npu</pre>
 </main>
 <footer class="footer">Roshi's Google Meet MCP · <a href="https://github.com/RIAEvangelist/roshi-google-meet-mcp">GitHub</a> · 100% Local-First</footer>
 </body>

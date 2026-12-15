@@ -67,7 +67,9 @@ from .hosting import (
 from .identities import delete_identity, get_identity, list_identities, set_default_identity, upsert_identity
 from .lan_share import bind_http_server_with_fallback, wrap_handler_with_lan_share
 from .lipsync_engine import (
+    ensure_identity_neural_rig,
     get_avatar_data_uri,
+    load_identity_neural_rig_payload,
     prepare_identity_avatar,
     probe_lipsync_capabilities,
     setup_tier2_lipsync_backend,
@@ -283,7 +285,8 @@ STUDIO_HTML = r"""<!DOCTYPE html>
             <div class="stage-controls">
               <button class="btn primary" id="testSpeakBtn">▶ Test Lip-Sync</button>
               <button class="btn" id="previewHandBtn">✋ Hand Preview</button>
-              <button class="btn" id="prepAvatarBtn">Prep Avatar Cache</button>
+              <button class="btn" id="prepAvatarBtn">Prep Avatar</button>
+              <button class="btn cyan" id="buildRigBtn" title="Build 15-pose LivePortrait 3D Neural Rig on Intel iGPU / NPU (0% discrete GPU)">✨ Build Neural Rig</button>
             </div>
           </div>
 
@@ -387,11 +390,11 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     <!-- RIGHT RAIL -->
     <aside class="rail right" id="rightRail">
       <div class="card">
-        <h2>Phase 1 & 2 Lip-Sync Engine</h2>
-        <div id="lipsyncSummary" class="muted">Loading GPU & Model Manager status…</div>
+        <h2>3-Tier Lip-Sync Engine</h2>
+        <div id="lipsyncSummary" class="muted">Loading No-GPU / iGPU+NPU / Discrete GPU status…</div>
         <div class="stage-controls" style="margin-top:8px;">
-          <button class="btn cyan" onclick="previewTier2('musetalk')">Preview MuseTalk 1.5</button>
-          <button class="btn" onclick="previewTier2('faster_liveportrait')">Preview FasterLivePortrait</button>
+          <button class="btn cyan" onclick="previewTier2('liveportrait_onnx')">Preview Tier 2 (LivePortrait iGPU)</button>
+          <button class="btn" onclick="previewTier2('musetalk')">Preview Tier 3 (MuseTalk RTX)</button>
         </div>
       </div>
 
@@ -440,11 +443,12 @@ https://roshi.meet.local/</pre>
     <div class="field"><label>Canonical Identity Avatar Portrait Path</label><input id="idAvatar" placeholder="Path to PNG/JPG portrait" /></div>
     <div class="row">
       <div class="field">
-        <label>Video Mode</label>
+        <label>Video Tier / Mode</label>
         <select id="idVideoMode">
-          <option value="auto">Auto (Tier 2 Neural -> Tier 1 Fallback)</option>
-          <option value="neural_lipsync">Phase 2 Neural Lip-Sync</option>
-          <option value="portrait_viseme">Phase 1 Zero-VRAM Portrait Viseme</option>
+          <option value="auto">Auto (Tier 3 RTX -> Tier 2 iGPU/NPU -> Tier 1 No-GPU)</option>
+          <option value="igpu_npu">Tier 2 · Integrated GPU / NPU (LivePortrait ONNX, 0% RTX)</option>
+          <option value="no_gpu">Tier 1 · Low / No-GPU (Canvas2D, 0% GPU)</option>
+          <option value="discrete_gpu">Tier 3 · Dedicated Good GPU (RTX CUDA)</option>
           <option value="camera_off">Camera Off</option>
         </select>
       </div>
@@ -484,8 +488,19 @@ const S = {
   selectedSessionId: '',
   avatarImg: null,
   avatarLoaded: false,
+  rigMeta: null,
+  rigImages: {},
+  rigReady: false,
+  rigIdleFrom: 'neutral',
+  rigIdleTo: 'neutral',
+  rigIdleStartMs: Date.now(),
+  rigIdleDurMs: 900,
+  rigNextIdleMs: Date.now() + 2400,
+  rigMaskCanvas: null,
+  rigMaskCtx: null,
   previewSpeakingUntil: 0,
   previewHandRaised: false,
+  blinkStartMs: 0,
   blinkUntil: 0,
   nextBlink: Date.now() + 2500,
   deferredPrompt: null,
@@ -584,7 +599,35 @@ function initLayoutControls() {
   });
 }
 
-// --- Live Avatar Canvas Preview ---
+// --- Live Avatar Canvas Preview (Supports Tier 2 LivePortrait 3D Rig + Tier 1 No-GPU!) ---
+function drawPreviewFeatheredMouth(ctx, visImg, w, h, alpha) {
+  if (!visImg || alpha <= 0.01) return;
+  if (!S.rigMaskCanvas || S.rigMaskCanvas.width !== w || S.rigMaskCanvas.height !== h) {
+    S.rigMaskCanvas = document.createElement('canvas');
+    S.rigMaskCanvas.width = w; S.rigMaskCanvas.height = h;
+    S.rigMaskCtx = S.rigMaskCanvas.getContext('2d');
+  }
+  const mctx = S.rigMaskCtx;
+  const mm = (S.rigMeta && S.rigMeta.mouth_mask) || { cx: w * 0.5, cy: h * 0.64, rx: w * 0.16, ry: h * 0.17 };
+  mctx.clearRect(0, 0, w, h);
+  mctx.globalCompositeOperation = 'source-over';
+  mctx.drawImage(visImg, 0, 0, w, h);
+  mctx.globalCompositeOperation = 'destination-in';
+  const maxR = Math.max(mm.rx, mm.ry, 40);
+  mctx.save();
+  mctx.translate(mm.cx, mm.cy);
+  mctx.scale(mm.rx / maxR, mm.ry / maxR);
+  const grad = mctx.createRadialGradient(0, 0, maxR * 0.42, 0, 0, maxR * 1.15);
+  grad.addColorStop(0.0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.68, 'rgba(255,255,255,0.92)');
+  grad.addColorStop(1.0, 'rgba(255,255,255,0)');
+  mctx.fillStyle = grad;
+  mctx.beginPath(); mctx.arc(0, 0, maxR * 1.18, 0, Math.PI * 2); mctx.fill();
+  mctx.restore();
+  mctx.globalCompositeOperation = 'source-over';
+  ctx.save(); ctx.globalAlpha = alpha; ctx.drawImage(S.rigMaskCanvas, 0, 0, w, h); ctx.restore();
+}
+
 function startAvatarPreview() {
   const canvas = document.getElementById('previewCanvas');
   const ctx = canvas.getContext('2d');
@@ -596,44 +639,76 @@ function startAvatarPreview() {
     const speaking = now < S.previewSpeakingUntil;
     const energy = speaking ? (0.35 + 0.55 * Math.abs(Math.sin(now / 110))) : 0;
 
-    const bg = ctx.createRadialGradient(w * 0.5, h * 0.38, 20, w * 0.5, h * 0.5, w * 0.72);
-    bg.addColorStop(0, '#132238'); bg.addColorStop(1, '#08101c');
-    ctx.fillStyle = bg; ctx.fillRect(0, 0, w, h);
+    if (S.rigReady && S.rigImages.neutral) {
+      const imgs = S.rigImages;
+      if (speaking && S.rigIdleTo !== 'neutral') {
+        S.rigIdleFrom = S.rigIdleTo; S.rigIdleTo = 'neutral'; S.rigIdleStartMs = now; S.rigIdleDurMs = 360;
+      } else if (!speaking && now >= S.rigNextIdleMs) {
+        const pool = ['neutral','neutral','gaze_left','gaze_right','gaze_up','nod_down','tilt_left','tilt_right'].filter(k => imgs[k]);
+        S.rigIdleFrom = S.rigIdleTo;
+        S.rigIdleTo = pool[Math.floor(Math.random() * pool.length)] || 'neutral';
+        S.rigIdleStartMs = now; S.rigIdleDurMs = 800; S.rigNextIdleMs = now + 2400 + Math.random() * 2400;
+      }
+      const rt = Math.max(0, Math.min(1, (now - S.rigIdleStartMs) / Math.max(120, S.rigIdleDurMs)));
+      const ease = rt * rt * (3 - 2 * rt);
+      const fromImg = imgs[S.rigIdleFrom] || imgs.neutral;
+      const toImg = imgs[S.rigIdleTo] || imgs.neutral;
+      ctx.globalAlpha = 1.0; ctx.drawImage(fromImg, 0, 0, w, h);
+      if (toImg !== fromImg && ease > 0.005) { ctx.globalAlpha = ease; ctx.drawImage(toImg, 0, 0, w, h); ctx.globalAlpha = 1.0; }
 
-    const swayX = Math.sin(now / 2300) * (speaking ? 2.8 : 1.5);
-    const swayY = Math.cos(now / 1900) * (speaking ? 2.2 : 1.3);
-    const breath = 1.0 + Math.sin(now / 2100) * 0.008 + energy * 0.012;
-
-    if (S.avatarLoaded && S.avatarImg) {
-      ctx.save();
-      ctx.translate(w / 2 + swayX, h / 2 + swayY);
-      ctx.scale(breath, breath);
-      const scale = Math.max(w / S.avatarImg.width, h / S.avatarImg.height);
-      const dw = S.avatarImg.width * scale, dh = S.avatarImg.height * scale;
-      ctx.drawImage(S.avatarImg, -dw / 2, -dh / 2, dw, dh);
+      if (now > S.nextBlink) { S.blinkStartMs = now; S.nextBlink = now + 3000 + Math.random() * 3000; }
+      const be = S.blinkStartMs ? (now - S.blinkStartMs) : 9999;
+      if (be >= 0 && be < 190 && imgs.blink_closed) {
+        const ph = Math.sin((be / 190.0) * Math.PI);
+        if (imgs.blink_half) { ctx.globalAlpha = Math.min(1, ph / 0.55); ctx.drawImage(imgs.blink_half, 0, 0, w, h); }
+        if (ph >= 0.4) { ctx.globalAlpha = Math.min(1, (ph - 0.35) / 0.65); ctx.drawImage(imgs.blink_closed, 0, 0, w, h); }
+        ctx.globalAlpha = 1.0;
+      }
       if (speaking) {
-        ctx.fillStyle = 'rgba(8,14,24,' + (0.28 + energy * 0.42).toFixed(2) + ')';
-        ctx.beginPath();
-        ctx.ellipse(0, h * 0.14, w * (0.04 + energy * 0.025), h * (0.012 + energy * 0.03), 0, 0, Math.PI * 2);
-        ctx.fill();
+        const seq = ['vis_mm','vis_oh','vis_aa_mid','vis_ee','vis_aa_wide','vis_oh'];
+        const vk = seq[Math.floor(now / 120) % seq.length];
+        if (imgs[vk]) drawPreviewFeatheredMouth(ctx, imgs[vk], w, h, 0.96);
       }
-      if (now > S.nextBlink) { S.blinkUntil = now + 120; S.nextBlink = now + 2600 + Math.random() * 2600; }
-      if (now < S.blinkUntil) {
-        ctx.fillStyle = 'rgba(8,16,28,0.22)';
-        ctx.fillRect(-w * 0.22, -h * 0.09, w * 0.44, h * 0.045);
-      }
-      ctx.restore();
     } else {
-      ctx.save();
-      ctx.translate(w / 2 + swayX, h / 2 + swayY);
-      ctx.beginPath(); ctx.arc(0, -10, 72 + energy * 10, 0, Math.PI * 2);
-      ctx.fillStyle = '#0f1d33'; ctx.fill();
-      ctx.lineWidth = 4 + energy * 4; ctx.strokeStyle = accent; ctx.stroke();
-      ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 44px system-ui,sans-serif';
-      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      const init = name.split(/\s+/).map(s => s[0] || '').join('').slice(0, 2).toUpperCase();
-      ctx.fillText(init || 'AI', 0, -12);
-      ctx.restore();
+      const bg = ctx.createRadialGradient(w * 0.5, h * 0.38, 20, w * 0.5, h * 0.5, w * 0.72);
+      bg.addColorStop(0, '#132238'); bg.addColorStop(1, '#08101c');
+      ctx.fillStyle = bg; ctx.fillRect(0, 0, w, h);
+
+      const swayX = Math.sin(now / 2300) * (speaking ? 2.8 : 1.5);
+      const swayY = Math.cos(now / 1900) * (speaking ? 2.2 : 1.3);
+      const breath = 1.0 + Math.sin(now / 2100) * 0.008 + energy * 0.012;
+
+      if (S.avatarLoaded && S.avatarImg) {
+        ctx.save();
+        ctx.translate(w / 2 + swayX, h / 2 + swayY);
+        ctx.scale(breath, breath);
+        const scale = Math.max(w / S.avatarImg.width, h / S.avatarImg.height);
+        const dw = S.avatarImg.width * scale, dh = S.avatarImg.height * scale;
+        ctx.drawImage(S.avatarImg, -dw / 2, -dh / 2, dw, dh);
+        if (speaking) {
+          ctx.fillStyle = 'rgba(8,14,24,' + (0.28 + energy * 0.42).toFixed(2) + ')';
+          ctx.beginPath();
+          ctx.ellipse(0, h * 0.14, w * (0.04 + energy * 0.025), h * (0.012 + energy * 0.03), 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        if (now > S.nextBlink) { S.blinkUntil = now + 120; S.nextBlink = now + 2600 + Math.random() * 2600; }
+        if (now < S.blinkUntil) {
+          ctx.fillStyle = 'rgba(8,16,28,0.22)';
+          ctx.fillRect(-w * 0.22, -h * 0.09, w * 0.44, h * 0.045);
+        }
+        ctx.restore();
+      } else {
+        ctx.save();
+        ctx.translate(w / 2 + swayX, h / 2 + swayY);
+        ctx.beginPath(); ctx.arc(0, -10, 72 + energy * 10, 0, Math.PI * 2);
+        ctx.fillStyle = '#0f1d33'; ctx.fill();
+        ctx.lineWidth = 4 + energy * 4; ctx.strokeStyle = accent; ctx.stroke();
+        ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 44px system-ui,sans-serif';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        const init = name.split(/\s+/).map(s => s[0] || '').join('').slice(0, 2).toUpperCase();
+        ctx.fillText(init || 'AI', 0, -12);
+        ctx.restore();
+      }
     }
 
     if (speaking) {
@@ -676,6 +751,7 @@ async function selectIdentity(iid) {
   const ident = S.identities.find(x => x.identity_id === iid);
   document.getElementById('activeIdentityPill').textContent = ident ? (ident.display_name + ' · ' + (ident.email || 'no email')) : 'No AI selected';
   S.avatarLoaded = false; S.avatarImg = null;
+  S.rigReady = false; S.rigImages = {}; S.rigMeta = null;
   if (iid) {
     try {
       const res = await api('/api/v1/identities/' + encodeURIComponent(iid) + '/avatar');
@@ -683,6 +759,20 @@ async function selectIdentity(iid) {
         const img = new Image();
         img.onload = () => { S.avatarImg = img; S.avatarLoaded = true; };
         img.src = res.data_uri;
+      }
+    } catch (e) {}
+    try {
+      const rig = await api('/api/v1/identities/' + encodeURIComponent(iid) + '/rig');
+      if (rig && rig.available && rig.frames_b64) {
+        S.rigMeta = rig.manifest || null;
+        Object.entries(rig.frames_b64).forEach(([k, b64]) => {
+          const im = new Image();
+          im.onload = () => {
+            S.rigImages[k] = im;
+            if (S.rigImages.neutral && S.rigImages.blink_closed) S.rigReady = true;
+          };
+          im.src = 'data:image/jpeg;base64,' + b64;
+        });
       }
     } catch (e) {}
   }
@@ -797,14 +887,22 @@ async function refreshAll() {
       ${h.token_preview ? `<div>Token: <code>${esc(h.token_preview)}</code></div>` : ''}
     `;
 
-    // Lip-sync summary
+    // 3-Tier Lip-Sync summary
     const ls = st.lipsync || {};
     const gpu = (ls.gpu && ls.gpu.gpus && ls.gpu.gpus[0]) || null;
-    document.getElementById('tierBadge').textContent = ls.recommended_tier === 'tier2_neural_lipsync' ? 'TIER 2 · NEURAL LIP-SYNC' : 'TIER 1 · ZERO-VRAM';
+    const igpu = ls.igpu_npu || {};
+    const tierMap = {
+      tier3_discrete_gpu: 'TIER 3 · DISCRETE GPU',
+      tier2_igpu_npu: 'TIER 2 · iGPU / NPU NEURAL',
+      tier1_no_gpu: 'TIER 1 · NO-GPU CANVAS',
+    };
+    const tb = document.getElementById('tierBadge');
+    tb.textContent = tierMap[ls.recommended_tier] || 'TIER 1 · NO-GPU CANVAS';
+    tb.className = 'badge ' + (ls.recommended_tier === 'tier2_igpu_npu' || ls.recommended_tier === 'tier3_discrete_gpu' ? 'green' : '');
     document.getElementById('lipsyncSummary').innerHTML = `
-      <div><b>Tier 1 (Portrait Viseme):</b> Ready (0 MB VRAM, 20 fps)</div>
-      <div><b>Tier 2 (Neural Lip-Sync):</b> ${ls.tier2_ready ? 'Installed (' + esc((ls.installed_tier2_backends || []).join(', ')) + ')' : 'Not installed yet (auto-falls back to Tier 1)'}</div>
-      <div><b>GPU:</b> ${gpu ? esc(gpu.name + ' (' + gpu.free_mb + ' / ' + gpu.total_mb + ' MB free)') : 'None detected'}</div>
+      <div><b>Tier 1 (No-GPU):</b> Ready · Canvas2D (0 MB VRAM, 0% GPU)</div>
+      <div><b>Tier 2 (iGPU / NPU):</b> ${ls.tier2_ready ? '<span style="color:var(--green)">Ready</span> (' + esc((ls.installed_tier2_backends || []).join(', ')) + ')' : 'Not installed'} · ${esc(igpu.igpu_name || 'No iGPU')}${igpu.npu_name ? ' + ' + esc(igpu.npu_name) : ''} (0% RTX load)</div>
+      <div><b>Tier 3 (Good GPU):</b> ${gpu ? esc(gpu.name + ' · ' + gpu.utilization_pct + '% util · ' + gpu.free_mb + '/' + gpu.total_mb + ' MB free') : 'None'}${ls.gpu && ls.gpu.discrete_gpu_busy ? ' <span class="badge gold">Busy -> Auto Tier 2</span>' : ''}</div>
       <div><b>Model Manager:</b> ${ls.model_manager_online ? 'Online' : 'Offline'} · <b>ffmpeg:</b> ${ls.ffmpeg_available ? '✓' : 'missing'}</div>
     `;
 
@@ -920,8 +1018,8 @@ document.getElementById('saveIdentityBtn').onclick = async () => {
 };
 
 document.getElementById('testSpeakBtn').onclick = () => {
-  S.previewSpeakingUntil = Date.now() + 3800;
-  logStatus('Playing 3.8s live Tier 1 viseme lip-sync preview on canvas.');
+  S.previewSpeakingUntil = Date.now() + 4200;
+  logStatus(S.rigReady ? 'Playing 4.2s live Tier 2 LivePortrait 3D neural lip-sync preview on canvas!' : 'Playing 4.2s Tier 1 No-GPU viseme preview on canvas.');
 };
 document.getElementById('previewHandBtn').onclick = () => {
   S.previewHandRaised = !S.previewHandRaised;
@@ -934,6 +1032,22 @@ document.getElementById('prepAvatarBtn').onclick = async () => {
     logStatus('Avatar prepared (' + res.mode + ') at ' + res.avatar_dir);
     await selectIdentity(S.selectedIdentityId);
   } catch (e) { logStatus('Avatar prep error: ' + e.message); }
+  finally { setLoading(false); }
+};
+document.getElementById('buildRigBtn').onclick = async () => {
+  if (!S.selectedIdentityId) { logStatus('Select an AI identity first.'); return; }
+  setLoading(true, 'Building 15-pose LivePortrait 3D Neural Rig on iGPU (0% RTX)…');
+  try {
+    const res = await api('/api/v1/identities/' + encodeURIComponent(S.selectedIdentityId) + '/build-rig', {
+      method: 'POST', body: JSON.stringify({ tier: 'tier2_igpu_npu', force: false })
+    });
+    if (res.ok) {
+      logStatus('Neural Rig ready on ' + (res.device_name || 'iGPU') + ' (' + res.frame_count + ' poses, ' + (res.cached ? 'cached' : res.build_sec + 's') + ').');
+      await selectIdentity(S.selectedIdentityId);
+    } else {
+      logStatus('Neural Rig error: ' + (res.error || 'failed'));
+    }
+  } catch (e) { logStatus('Neural Rig error: ' + e.message); }
   finally { setLoading(false); }
 };
 
@@ -1235,6 +1349,19 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
                 self._send_json({"identity_id": iid, "data_uri": get_avatar_data_uri(ident)})
                 return
 
+            if path.startswith("/api/v1/identities/") and path.endswith("/rig"):
+                iid = urllib.parse.unquote(path[len("/api/v1/identities/") : -len("/rig")].strip("/"))
+                ident = get_identity(iid, self.config_dir)
+                if not ident:
+                    self._send_json({"error": f"Unknown identity: {iid}"}, status=404)
+                    return
+                payload = load_identity_neural_rig_payload(ident)
+                if not payload:
+                    self._send_json({"identity_id": iid, "available": False})
+                    return
+                self._send_json({"identity_id": iid, "available": True, **payload})
+                return
+
             if path == "/api/v1/browser/profiles":
                 bid = (qs.get("browser") or ["chrome"])[0]
                 self._send_json({"browser": bid, "profiles": discover_browser_profiles(bid)})
@@ -1343,10 +1470,25 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
                 self._send_json(prepare_identity_avatar(ident))
                 return
 
+            if path.startswith("/api/v1/identities/") and path.endswith("/build-rig"):
+                iid = urllib.parse.unquote(path[len("/api/v1/identities/") : -len("/build-rig")].strip("/"))
+                ident = get_identity(iid, self.config_dir)
+                if not ident:
+                    self._send_json({"error": f"Unknown identity: {iid}"}, status=404)
+                    return
+                self._send_json(
+                    ensure_identity_neural_rig(
+                        ident,
+                        tier=str(body.get("tier") or "tier2_igpu_npu"),
+                        force=bool(body.get("force", False)),
+                    )
+                )
+                return
+
             if path == "/api/v1/lipsync/setup":
                 self._send_json(
                     setup_tier2_lipsync_backend(
-                        backend=str(body.get("backend") or "musetalk"),
+                        backend=str(body.get("backend") or "liveportrait_onnx"),
                         dry_run=bool(body.get("dry_run", True)),
                         confirm=bool(body.get("confirm", False)),
                     )

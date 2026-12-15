@@ -22,7 +22,12 @@ from .dashboard import run_dashboard_server
 from .desktop_app import open_dashboard_window
 from .hosting import disable_intranet, enable_intranet, get_hosting_status, rotate_token
 from .identities import delete_identity, list_identities, set_default_identity, upsert_identity
-from .lipsync_engine import prepare_identity_avatar, probe_lipsync_capabilities, setup_tier2_lipsync_backend
+from .lipsync_engine import (
+    ensure_identity_neural_rig,
+    prepare_identity_avatar,
+    probe_lipsync_capabilities,
+    setup_tier2_lipsync_backend,
+)
 from .meet_controller import MeetController
 from .policy import load_policy, set_policy_cli_lock
 
@@ -61,12 +66,16 @@ def build_parser() -> argparse.ArgumentParser:
     iprep.add_argument("--id", required=True)
 
     # lipsync
-    pl = sub.add_parser("lipsync", help="Inspect & configure Phase 1/2 local lip-sync engine")
+    pl = sub.add_parser("lipsync", help="Inspect & configure 3-tier local lip-sync engine (No-GPU / iGPU+NPU / Discrete GPU)")
     lsub = pl.add_subparsers(dest="lcmd", required=True)
-    lsub.add_parser("status", help="Probe GPU VRAM & Tier 1/Tier 2 lip-sync readiness")
-    ls_set = lsub.add_parser("setup", help="Preview or install a Phase 2 neural lip-sync backend")
-    ls_set.add_argument("--backend", default="musetalk")
+    lsub.add_parser("status", help="Probe 3-tier No-GPU / iGPU+NPU / Discrete GPU readiness")
+    ls_set = lsub.add_parser("setup", help="Preview or install a Tier 2 (iGPU/NPU) or Tier 3 (Discrete GPU) neural backend")
+    ls_set.add_argument("--backend", default="liveportrait_onnx")
     ls_set.add_argument("--execute", action="store_true", help="Actually install (default is dry-run preview)")
+    ls_rig = lsub.add_parser("build-rig", help="Build a 15-pose LivePortrait 3D neural rig for an AI identity on iGPU/NPU")
+    ls_rig.add_argument("--id", required=True, help="AI identity_id")
+    ls_rig.add_argument("--tier", default="tier2_igpu_npu", choices=["tier2_igpu_npu", "tier3_discrete_gpu"])
+    ls_rig.add_argument("--force", action="store_true")
 
     # policy
     pp = sub.add_parser("policy", help="Inspect or CLI-lock Google Meet privacy & etiquette policy")
@@ -171,6 +180,13 @@ def main(argv: list[str] | None = None) -> int:
             _dump(probe_lipsync_capabilities())
         elif args.lcmd == "setup":
             _dump(setup_tier2_lipsync_backend(backend=args.backend, dry_run=not args.execute, confirm=bool(args.execute)))
+        elif args.lcmd == "build-rig":
+            from .identities import get_identity
+
+            ident = get_identity(args.id)
+            if not ident:
+                raise SystemExit(f"Unknown identity: {args.id}")
+            _dump(ensure_identity_neural_rig(ident, tier=args.tier, force=bool(args.force)))
         return 0
 
     if args.cmd == "policy":

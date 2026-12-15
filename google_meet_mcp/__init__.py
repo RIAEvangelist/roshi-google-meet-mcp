@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 VERSION = __version__
 
 SERVICE_ID = "roshi-google-meet-mcp"
@@ -21,16 +21,27 @@ PARTICIPATION_MODES: tuple[str, ...] = (
 
 VIDEO_MODES: tuple[str, ...] = (
     "auto",
+    "discrete_gpu",
+    "igpu_npu",
+    "no_gpu",
     "neural_lipsync",
     "portrait_viseme",
     "camera_off",
 )
 
+VIDEO_TIERS: tuple[str, ...] = (
+    "tier1_no_gpu",
+    "tier2_igpu_npu",
+    "tier3_discrete_gpu",
+    "camera_off",
+)
+
 LIPSYNC_BACKENDS: tuple[str, ...] = (
+    "liveportrait_onnx",
+    "wav2lip_onnx",
     "musetalk",
     "faster_liveportrait",
     "ditto",
-    "wav2lip_onnx",
     "portrait_viseme",
 )
 
