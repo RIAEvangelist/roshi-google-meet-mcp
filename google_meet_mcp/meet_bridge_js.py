@@ -25,7 +25,7 @@ from typing import Any
 
 MEET_BRIDGE_BOOTSTRAP_JS = r"""
 (function(cfg) {
-  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.4.0') {
+  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.4.2') {
     window.__roshiMeetBridge.updateConfig(cfg);
     return { installed: true, reused: true, sessionId: window.__roshiMeetBridge.cfg.sessionId };
   }
@@ -103,6 +103,15 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
     origGetUserMedia: null,
     overlayHost: null,
   };
+
+  function installVisibilityKeepalive() {
+    // Prevent Chrome occlusion from making Google Meet pause live caption DOM updates!
+    try {
+      Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
+      Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    } catch (e) {}
+  }
 
   function ensureCanvas() {
     if (state.canvas) return state.canvas;
@@ -782,7 +791,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
   }
 
   const bridge = {
-    version: '0.4.0',
+    version: '0.4.2',
     cfg: state.cfg,
     updateConfig(nextCfg) {
       Object.assign(state.cfg, nextCfg || {});
@@ -969,17 +978,60 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       }
       return { clicked: false, error: 'Unknown action: ' + name };
     },
+    readCaptionBlocks() {
+      const reg = document.querySelector('[role="region"][aria-label*="Caption" i]');
+      if (!reg) return [];
+      const out = [];
+      for (const ch of Array.from(reg.children)) {
+        const lines = (ch.innerText || '').split('\n').map(x => x.trim()).filter(Boolean);
+        if (lines.length >= 2) {
+          const speaker = lines[0];
+          const text = lines.slice(1).join(' ').trim();
+          if (text) out.push({ speaker, text, isSelf: speaker.toLowerCase() === 'you' });
+        }
+      }
+      return out;
+    },
+    openChatPanel() {
+      const existing = document.querySelector('textarea[aria-label*="Send a message"], textarea[name="chatTextInput"]');
+      if (existing && existing.offsetParent !== null) return { opened: true, already: true };
+      const direct = clickButtonByLabel(['Chat with everyone', 'In-call messages', 'Open chat']);
+      if (direct.clicked) return { opened: true, matched: direct.matched };
+      const more = clickButtonByLabel(['More options']);
+      if (more.clicked) {
+        const item = Array.from(document.querySelectorAll('[role="menuitem"], li, button'))
+          .find(x => x.offsetParent !== null && /in-call messages|chat with everyone/i.test((x.innerText || '') + ' ' + (x.getAttribute('aria-label') || '')));
+        if (item) { item.click(); return { opened: true, matched: 'more->in-call-messages' }; }
+      }
+      return { opened: false };
+    },
     sendChat(text) {
-      clickButtonByLabel(['Chat with everyone', 'Open chat']);
+      bridge.openChatPanel();
       const box = document.querySelector('textarea[aria-label*="Send a message"], textarea[name="chatTextInput"], [role="textbox"][aria-label*="message"]');
       if (!box) return { sent: false, error: 'In-call chat input box not found.' };
       box.focus();
-      box.value = text;
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+      if (setter && setter.set) setter.set.call(box, text);
+      else box.value = text;
       box.dispatchEvent(new Event('input', { bubbles: true }));
-      const sendBtn = clickButtonByLabel(['Send a message', '^Send$']);
+      const sendBtn = clickButtonByLabel(['Send a message', '^Send$', 'Send message']);
       return { sent: !!sendBtn.clicked, matched: sendBtn.matched };
     },
     readChat() {
+      const box = document.querySelector('textarea[aria-label*="Send a message"], textarea[name="chatTextInput"]');
+      if (box) {
+        let p = box;
+        for (let i = 0; i < 8 && p.parentElement; i++) {
+          p = p.parentElement;
+          if ((p.innerText || '').includes('In-call messages')) break;
+        }
+        const raw = (p.innerText || '').trim();
+        if (raw) {
+          const lines = raw.split('\n').map(s => s.trim()).filter(Boolean)
+            .filter(s => !/^(In-call messages|close|Close|Let participants send messages|chat|Continuous chat|Messages will not be saved|send|Send message|Hover over a message|keep|Pin message)$/i.test(s) && !s.startsWith('Messages will not be saved'));
+          return lines.slice(-60).map(t => ({ text: t }));
+        }
+      }
       const items = Array.from(document.querySelectorAll('[data-message-text], .oIy2qc, .GDhqjd')).slice(-60);
       return items.map(el => ({
         text: (el.getAttribute('data-message-text') || el.innerText || '').trim(),
@@ -1018,6 +1070,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
     },
   };
 
+  installVisibilityKeepalive();
   ensureCanvas();
   installGetUserMediaHook();
   installOverlay();

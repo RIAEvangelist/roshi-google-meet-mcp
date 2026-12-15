@@ -354,17 +354,40 @@ def speak_in_meeting(
     session_id: str,
     text: str,
     raise_hand_first: bool = False,
+    fast_kokoro: bool | None = None,
+    kokoro_voice: str = "af_heart",
     dry_run: bool = True,
     confirm_speak: bool = False,
 ) -> str:
-    """Preview (`dry_run=True`), queue for approval, or speak aloud in Google Meet using the AI's locked `roshi-speech-mcp` voice profile and synchronized lip-sync avatar."""
+    """Preview (`dry_run=True`), queue for approval, or speak aloud in Google Meet with synchronized lip-sync (auto-selects fast zero-RTX Kokoro-82M when RTX is busy)."""
     return _json(
         _CONTROLLER.queue_or_speak(
             session_id=session_id,
             text=text,
             raise_hand_first=raise_hand_first,
+            fast_kokoro=fast_kokoro,
+            kokoro_voice=kokoro_voice,
             dry_run=dry_run,
             confirm_speak=confirm_speak,
+        )
+    )
+
+
+@mcp.tool()
+def listen_in_meeting(
+    session_id: str,
+    timeout_sec: float = 45.0,
+    pause_sec: float = 0.9,
+) -> str:
+    """Direct Real-Agent Pipe: wait for the next live human spoken phrase (captions) OR in-call chat message in Google Meet and return it directly to the real AI agent.
+
+    Perks the AI's ears immediately when a human starts speaking so they get instant visual feedback while the real agent prepares its honest reply.
+    """
+    return _json(
+        _CONTROLLER.listen_for_incoming_event(
+            session_id,
+            timeout_sec=timeout_sec,
+            pause_sec=pause_sec,
         )
     )
 

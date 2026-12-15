@@ -29,6 +29,7 @@ from .lipsync_engine import (
     get_avatar_data_uri,
     load_identity_neural_rig_payload,
     prepare_identity_avatar,
+    probe_gpu,
     probe_lipsync_capabilities,
     resolve_effective_video_tier,
 )
@@ -742,6 +743,8 @@ class MeetController:
         raise_hand_first: bool = False,
         dry_run: bool = True,
         confirm_speak: bool = False,
+        fast_kokoro: bool | None = None,
+        kokoro_voice: str = "af_heart",
         requested_by: str = "agent",
     ) -> dict[str, Any]:
         """Draft an utterance to the approval queue or synthesize & speak it live with lip-sync."""
@@ -805,7 +808,12 @@ class MeetController:
             video_tier=tier_info["tier"],
             requested_by=requested_by,
         )
-        return self._deliver_utterance(item["utterance_id"], lower_hand_after=True)
+        return self._deliver_utterance(
+            item["utterance_id"],
+            lower_hand_after=True,
+            fast_kokoro=fast_kokoro,
+            kokoro_voice=kokoro_voice,
+        )
 
     def approve_queued_speech(self, utterance_id: str, *, approve: bool = True, edited_text: str = "") -> dict[str, Any]:
         item = self.vault.get_speech_item(utterance_id)
@@ -819,7 +827,14 @@ class MeetController:
         self.vault.update_speech_item(utterance_id, status="approved")
         return self._deliver_utterance(utterance_id, lower_hand_after=True)
 
-    def _deliver_utterance(self, utterance_id: str, *, lower_hand_after: bool = True) -> dict[str, Any]:
+    def _deliver_utterance(
+        self,
+        utterance_id: str,
+        *,
+        lower_hand_after: bool = True,
+        fast_kokoro: bool | None = None,
+        kokoro_voice: str = "af_heart",
+    ) -> dict[str, Any]:
         item = self.vault.get_speech_item(utterance_id)
         if not item:
             raise KeyError(f"Unknown utterance_id: {utterance_id}")
@@ -828,11 +843,20 @@ class MeetController:
         audio_dir = ensure_private_dir(Path(self.audio_dir or get_default_audio_dir()))
         out_audio = audio_dir / f"{utterance_id}.mp3"
 
+        # Auto-select fast zero-RTX Kokoro-82M (~0.6s, zero stutter!) when discrete GPU is saturated (>= 80%)
+        if fast_kokoro is None:
+            gpu = probe_gpu()
+            use_fast = bool(gpu.get("discrete_gpu_busy"))
+        else:
+            use_fast = bool(fast_kokoro)
+
         synth = synthesize_via_speech_daemon(
             item["text"],
             voice_profile=item.get("voice_profile") or ident.get("voice_profile") or "",
             output_path=out_audio,
             audio_format="mp3",
+            fast_kokoro=use_fast,
+            kokoro_voice=kokoro_voice,
         )
         if not synth.get("ok"):
             updated = self.vault.update_speech_item(utterance_id, status="tts_unavailable", error=str(synth.get("error") or "TTS failed"))
@@ -943,7 +967,24 @@ class MeetController:
         res = self._eval_session(
             session_id,
             f"window.__roshiMeetBridge ? window.__roshiMeetBridge.sendChat({json.dumps(clean_text)}) : {{error:'bridge_not_loaded'}}",
+            user_gesture=True,
         )
+        # Reliable CDP Input.insertText + Enter fallback if Google Meet's React textarea didn't submit on .click()
+        if isinstance(res, dict) and not res.get("sent"):
+            with _LOCK:
+                handle = self._active_tabs.get(session_id)
+            if handle:
+                try:
+                    client: TwinBridgeClient = handle["client"]
+                    tab_id = int(handle["tab_id"])
+                    self._eval_tab(client, tab_id, "window.__roshiMeetBridge && window.__roshiMeetBridge.openChatPanel()", user_gesture=True)
+                    self._eval_tab(client, tab_id, "(() => { const b = document.querySelector('textarea[aria-label*=\"Send a message\"], textarea[name=\"chatTextInput\"]'); if (b) { b.focus(); b.value = ''; } })()", user_gesture=True)
+                    client.dispatch("cdp.command", {"tabId": tab_id, "method": "Input.insertText", "params": {"text": clean_text}}, timeout=6.0)
+                    for et in ("keyDown", "keyUp"):
+                        client.dispatch("cdp.command", {"tabId": tab_id, "method": "Input.dispatchKeyEvent", "params": {"type": et, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}}, timeout=6.0)
+                    res = {"sent": True, "method": "cdp_insert_text_enter"}
+                except Exception:
+                    pass
         saved = self.vault.add_chat_message(
             session_id=session_id,
             sender=meeting["identity_name"] or meeting["identity_id"],
@@ -970,3 +1011,103 @@ class MeetController:
                         self.vault.add_chat_message(session_id=session_id, sender="Participant", text=txt, is_outgoing=False)
                         existing.add(txt)
         return {"session_id": session_id, "messages": self.vault.list_chat_messages(session_id, limit=limit)}
+
+    def listen_for_incoming_event(
+        self,
+        session_id: str,
+        *,
+        timeout_sec: float = 45.0,
+        pause_sec: float = 0.9,
+        poll_sec: float = 0.25,
+    ) -> dict[str, Any]:
+        """Direct Real-Agent Pipe: long-poll live Meet captions AND in-call chat for the next human utterance or chat message.
+
+        Perks the AI's ears (`triggerEarPerk()`) the instant someone starts speaking, waits for them
+        to finish (~0.9s pause), records the event in MeetVault, and returns it straight to the REAL AI agent!
+        """
+        import time
+
+        meeting = self.vault.get_meeting(session_id)
+        if not meeting:
+            raise KeyError(f"Unknown session_id: {session_id}")
+
+        def _snap_caps() -> list[dict[str, Any]]:
+            val = self._eval_session(
+                session_id,
+                "window.__roshiMeetBridge ? window.__roshiMeetBridge.readCaptionBlocks().filter(b => !b.isSelf) : []",
+                timeout=6.0,
+            )
+            return val if isinstance(val, list) else []
+
+        def _snap_chat() -> list[str]:
+            val = self._eval_session(
+                session_id,
+                "window.__roshiMeetBridge ? window.__roshiMeetBridge.readChat().map(x => x.text) : []",
+                timeout=6.0,
+            )
+            return [str(x) for x in val] if isinstance(val, list) else []
+
+        base_caps = _snap_caps()
+        base_cap_tail = str(base_caps[-1]["text"]) if base_caps else ""
+        base_cap_sig = json.dumps(base_caps)
+        base_chat = _snap_chat()
+        base_chat_set = set(base_chat)
+
+        last_cap_sig = base_cap_sig
+        pending_speech: dict[str, str] | None = None
+        last_speech_change = 0.0
+        deadline = time.monotonic() + max(2.0, min(180.0, float(timeout_sec)))
+
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            # 1. Check live speech captions
+            caps = _snap_caps()
+            sig = json.dumps(caps)
+            if caps and sig != last_cap_sig:
+                newest = caps[-1]
+                ntext = str(newest.get("text") or "").strip()
+                if ntext and ntext != base_cap_tail:
+                    delta = ntext[len(base_cap_tail) :].strip() if (base_cap_tail and ntext.startswith(base_cap_tail)) else ntext
+                    if delta:
+                        if pending_speech is None:
+                            self._eval_session(
+                                session_id,
+                                "window.__roshiMeetBridge && window.__roshiMeetBridge.triggerEarPerk('ear_perk')",
+                                timeout=2.0,
+                            )
+                        pending_speech = {"speaker": str(newest.get("speaker") or "Speaker"), "text": delta}
+                        last_speech_change = now
+                last_cap_sig = sig
+
+            if pending_speech and (now - last_speech_change) >= max(0.4, float(pause_sec)):
+                try:
+                    self.vault.add_caption(session_id=session_id, speaker=pending_speech["speaker"], text=pending_speech["text"])
+                except Exception:
+                    pass
+                return {
+                    "event": "speech",
+                    "session_id": session_id,
+                    "speaker": pending_speech["speaker"],
+                    "text": pending_speech["text"],
+                }
+
+            # 2. Check in-call chat messages
+            chat_now = _snap_chat()
+            new_chats = [m for m in chat_now if m not in base_chat_set]
+            if new_chats:
+                joined = " | ".join(new_chats[-3:])
+                try:
+                    self.vault.add_chat_message(session_id=session_id, sender="Participant", text=joined, is_outgoing=False)
+                except Exception:
+                    pass
+                return {
+                    "event": "chat",
+                    "session_id": session_id,
+                    "speaker": "Participant",
+                    "text": joined,
+                    "messages": new_chats,
+                }
+
+            time.sleep(max(0.15, float(poll_sec)))
+
+        return {"event": "timeout", "session_id": session_id}

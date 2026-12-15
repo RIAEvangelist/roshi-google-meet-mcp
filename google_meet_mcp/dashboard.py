@@ -1432,6 +1432,13 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
                 self._send_json({"meetings": self.controller.vault.list_meetings(status=status_filter, limit=60)})
                 return
 
+            if path.startswith("/api/v1/meetings/") and path.endswith("/listen"):
+                sid = urllib.parse.unquote(path[len("/api/v1/meetings/") : -len("/listen")].strip("/"))
+                tout = float((qs.get("timeout") or ["45"])[0])
+                psec = float((qs.get("pause") or ["0.9"])[0])
+                self._send_json(self.controller.listen_for_incoming_event(sid, timeout_sec=tout, pause_sec=psec))
+                return
+
             if path.startswith("/api/v1/meetings/") and path.endswith("/voice-loop"):
                 sid = urllib.parse.unquote(path[len("/api/v1/meetings/") : -len("/voice-loop")].strip("/"))
                 self._send_json(self.controller.voice_loops.status(sid))
@@ -1640,6 +1647,13 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
                 self._send_json(res)
                 return
 
+            if path.startswith("/api/v1/meetings/") and path.endswith("/listen"):
+                sid = urllib.parse.unquote(path[len("/api/v1/meetings/") : -len("/listen")].strip("/"))
+                tout = float((qs.get("timeout") or ["45"])[0])
+                psec = float((qs.get("pause") or ["0.9"])[0])
+                self._send_json(self.controller.listen_for_incoming_event(sid, timeout_sec=tout, pause_sec=psec))
+                return
+
             if path.startswith("/api/v1/meetings/") and path.endswith("/voice-loop"):
                 sid = urllib.parse.unquote(path[len("/api/v1/meetings/") : -len("/voice-loop")].strip("/"))
                 act = str(body.get("action") or "status").strip().lower()
@@ -1682,6 +1696,7 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
 
             if path.startswith("/api/v1/meetings/") and path.endswith("/speak"):
                 sid = urllib.parse.unquote(path[len("/api/v1/meetings/") : -len("/speak")].strip("/"))
+                fk = body.get("fast_kokoro")
                 self._send_json(
                     self.controller.queue_or_speak(
                         session_id=sid,
@@ -1689,6 +1704,8 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
                         raise_hand_first=bool(body.get("raise_hand_first", False)),
                         dry_run=bool(body.get("dry_run", True)),
                         confirm_speak=bool(body.get("confirm_speak", False)),
+                        fast_kokoro=None if fk is None else bool(fk),
+                        kokoro_voice=str(body.get("kokoro_voice") or "af_heart"),
                         requested_by="studio",
                     )
                 )
