@@ -703,13 +703,13 @@ class MeetController:
         sid = item["session_id"]
         ident = self._get_identity_or_raise(item["identity_id"])
         audio_dir = ensure_private_dir(Path(self.audio_dir or get_default_audio_dir()))
-        out_wav = audio_dir / f"{utterance_id}.wav"
+        out_audio = audio_dir / f"{utterance_id}.mp3"
 
         synth = synthesize_via_speech_daemon(
             item["text"],
             voice_profile=item.get("voice_profile") or ident.get("voice_profile") or "",
-            output_path=out_wav,
-            audio_format="wav",
+            output_path=out_audio,
+            audio_format="mp3",
         )
         if not synth.get("ok"):
             updated = self.vault.update_speech_item(utterance_id, status="tts_unavailable", error=str(synth.get("error") or "TTS failed"))
