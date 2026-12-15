@@ -264,6 +264,9 @@ def test_controller_dry_run_safety_gates(tmp_path: Path):
     assert "getUserMedia" in js
     assert "loadNeuralRigFrames" in js
     assert "renderNeuralRigFrame" in js
+    assert "triggerEarPerk" in js
+    assert "muteTabSpeakers" in js
+    assert ctrl.voice_loops.status(sid)["running"] is False
 
 
 def test_hosting_and_dashboard_http(tmp_path: Path):

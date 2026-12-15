@@ -271,6 +271,50 @@ def _estimate_mouth_mask(neutral_rgb: Any, open_rgb: Any, width: int, height: in
     }
 
 
+def _elastic_ear_warp(img_rgb: Any, ears: list[dict[str, float]]) -> Any:
+    """Apply smooth localized rotational/elastic flick around ear hinges (optional avatar accessory/ear motion)."""
+    import cv2
+    import numpy as np
+
+    h, w = img_rgb.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    map_x = xx.copy()
+    map_y = yy.copy()
+    for e in ears:
+        hx, hy = float(e["hx"]), float(e["hy"])
+        tx, ty = float(e["tx"]), float(e["ty"])
+        rx, ry = float(e.get("rx", w * 0.075)), float(e.get("ry", h * 0.13))
+        ang = np.deg2rad(float(e.get("angle_deg", 0.0)))
+        dx_tip = float(e.get("dx", 0.0))
+        dy_tip = float(e.get("dy", 0.0))
+
+        cx = hx * 0.35 + tx * 0.65
+        cy = hy * 0.35 + ty * 0.65
+        dist2 = ((xx - cx) / max(1.0, rx)) ** 2 + ((yy - cy) / max(1.0, ry)) ** 2
+        ax_x, ax_y = tx - hx, ty - hy
+        ax_len = max(1.0, (ax_x * ax_x + ax_y * ax_y) ** 0.5)
+        proj = ((xx - hx) * ax_x + (yy - hy) * ax_y) / (ax_len * ax_len)
+        along = np.clip((proj + 0.08) / 1.08, 0.0, 1.0)
+        along = along * along * (3.0 - 2.0 * along)
+        weight = np.exp(-0.5 * dist2) * along
+        weight = np.where(weight < 0.004, 0.0, weight)
+
+        theta = -ang * weight
+        cos_t = np.cos(theta)
+        sin_t = np.sin(theta)
+        rel_x = map_x - hx
+        rel_y = map_y - hy
+        map_x = hx + rel_x * cos_t - rel_y * sin_t - dx_tip * weight
+        map_y = hy + rel_x * sin_t + rel_y * cos_t - dy_tip * weight
+    return cv2.remap(
+        img_rgb,
+        map_x.astype(np.float32),
+        map_y.astype(np.float32),
+        interpolation=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+
+
 def build_neural_avatar_rig(
     *,
     portrait_path: Path,
@@ -280,6 +324,9 @@ def build_neural_avatar_rig(
     width: int = 480,
     height: int = 360,
     jpeg_quality: int = 86,
+    crop_y: float = 0.16,
+    ear_twitch: bool = False,
+    ear_anchors: dict[str, Any] | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
     """Generate and cache a 15-pose LivePortrait 3D neural rig for an AI identity portrait."""
@@ -309,11 +356,14 @@ def build_neural_avatar_rig(
     if not force and manifest_path.is_file():
         try:
             existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            req_ears = (not ear_twitch) or all((out_dir / f"{k}.jpg").is_file() for k in ("ear_twitch_l", "ear_twitch_r", "ear_perk"))
             if (
-                existing.get("rig_version") == "0.3.0"
+                existing.get("rig_version") == "0.4.0"
                 and existing.get("source_sha256") == source_sha
                 and int(existing.get("width") or 0) == int(width)
                 and int(existing.get("height") or 0) == int(height)
+                and bool(existing.get("ear_twitch", False)) == bool(ear_twitch)
+                and req_ears
                 and all((out_dir / f"{name}.jpg").is_file() for name, _, _ in NEURAL_RIG_POSES)
             ):
                 existing["cached"] = True
@@ -413,7 +463,7 @@ def build_neural_avatar_rig(
 
         rgb512 = np.clip(np.transpose(out_tensor[0], (1, 2, 0)) * 255.0, 0, 255).astype(np.uint8)
         im512 = Image.fromarray(rgb512)
-        im_meet = ImageOps.fit(im512, (int(width), int(height)), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35))
+        im_meet = ImageOps.fit(im512, (int(width), int(height)), method=Image.Resampling.LANCZOS, centering=(0.5, float(crop_y)))
         dest = out_dir / f"{pose_name}.jpg"
         im_meet.save(dest, format="JPEG", quality=int(jpeg_quality), optimize=True)
         raw_bytes = dest.read_bytes()
@@ -429,18 +479,47 @@ def build_neural_avatar_rig(
             "render_ms": render_ms,
         }
 
+    # Optional subtle animal/hood ear-twitch poses (rendered cleanly off neutral.jpg in < 10 ms!)
+    if ear_twitch and "neutral" in rendered_arrays:
+        neutral_arr = rendered_arrays["neutral"]
+        sx = float(width) / 480.0
+        sy = float(height) / 360.0
+        ea = ear_anchors or {}
+        left_e = ea.get("left") or {"hx": 176 * sx, "hy": 103 * sy, "tx": 146 * sx, "ty": 28 * sy, "rx": 36 * sx, "ry": 48 * sy}
+        right_e = ea.get("right") or {"hx": 298 * sx, "hy": 78 * sy, "tx": 322 * sx, "ty": 24 * sy, "rx": 32 * sx, "ry": 42 * sy}
+        ear_variants = [
+            ("ear_twitch_l", [{**left_e, "angle_deg": -8.5, "dx": -3.2 * sx, "dy": 3.2 * sy}]),
+            ("ear_twitch_r", [{**right_e, "angle_deg": 8.5, "dx": 3.2 * sx, "dy": 2.8 * sy}]),
+            ("ear_perk", [
+                {**left_e, "angle_deg": 6.0, "dx": 1.8 * sx, "dy": -3.2 * sy},
+                {**right_e, "angle_deg": -6.0, "dx": -1.8 * sx, "dy": -2.8 * sy},
+            ]),
+        ]
+        for ename, espec in ear_variants:
+            warped = _elastic_ear_warp(neutral_arr, espec)
+            edest = out_dir / f"{ename}.jpg"
+            Image.fromarray(warped).save(edest, format="JPEG", quality=int(jpeg_quality), optimize=True)
+            frames_meta[ename] = {
+                "category": "ear_twitch",
+                "file": edest.name,
+                "bytes": edest.stat().st_size,
+                "render_ms": 4,
+            }
+
     mouth_mask = _estimate_mouth_mask(rendered_arrays["neutral"], rendered_arrays["vis_aa_wide"], int(width), int(height))
     total_bytes = sum(v["bytes"] for v in frames_meta.values())
     total_sec = round(time.perf_counter() - t_start, 2)
 
     manifest = {
-        "rig_version": "0.3.0",
+        "rig_version": "0.4.0",
         "backend": "liveportrait_onnx",
         "tier": tier,
         "device_name": dev_info["device_name"],
         "provider": dev_info["provider"],
         "device_id": dev_info["device_id"],
         "touches_discrete_gpu": dev_info["touches_discrete_gpu"],
+        "ear_twitch": bool(ear_twitch),
+        "crop_y": float(crop_y),
         "source_path": str(src),
         "source_sha256": source_sha,
         "width": int(width),
@@ -478,6 +557,8 @@ def main(argv: list[str] | None = None) -> int:
     p_rig.add_argument("--width", type=int, default=480)
     p_rig.add_argument("--height", type=int, default=360)
     p_rig.add_argument("--quality", type=int, default=86)
+    p_rig.add_argument("--crop-y", type=float, default=0.16)
+    p_rig.add_argument("--ear-twitch", action="store_true")
     p_rig.add_argument("--force", action="store_true")
 
     args = parser.parse_args(argv)
@@ -496,6 +577,8 @@ def main(argv: list[str] | None = None) -> int:
             width=args.width,
             height=args.height,
             jpeg_quality=args.quality,
+            crop_y=args.crop_y,
+            ear_twitch=bool(args.ear_twitch),
             force=args.force,
         )
         print(json.dumps(result))

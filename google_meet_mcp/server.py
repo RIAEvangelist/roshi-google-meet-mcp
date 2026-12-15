@@ -140,11 +140,12 @@ def manage_lipsync_engine(
     backend: str = "liveportrait_onnx",
     video_mode: str = "auto",
     identity_id: str = "",
+    ear_twitch: bool = False,
     force: bool = False,
     dry_run: bool = True,
     confirm: bool = False,
 ) -> str:
-    """Inspect 3-tier hardware lip-sync readiness (`tier1_no_gpu`, `tier2_igpu_npu`, `tier3_discrete_gpu`), install backends, or build an AI's 15-pose 3D neural rig.
+    """Inspect 3-tier hardware lip-sync readiness (`tier1_no_gpu`, `tier2_igpu_npu`, `tier3_discrete_gpu`), install backends, or build an AI's multi-pose 3D neural rig (with optional `ear_twitch`).
 
     Actions: `status` | `probe_gpu` | `probe_igpu_npu` | `resolve_tier` | `setup_tier2` | `build_rig`.
     `setup_tier2` defaults to `dry_run=True` preview; pass `dry_run=False, confirm=True` only when explicitly authorized.
@@ -165,7 +166,7 @@ def manage_lipsync_engine(
         if not ident:
             raise ValueError("Identity not found. Create an AI identity first with manage_identity.")
         tier_choice = "tier3_discrete_gpu" if str(video_mode).lower() in ("discrete_gpu", "tier3_discrete_gpu") else "tier2_igpu_npu"
-        return _json(ensure_identity_neural_rig(ident, tier=tier_choice, force=force))
+        return _json(ensure_identity_neural_rig(ident, tier=tier_choice, ear_twitch=ear_twitch, force=force))
     raise ValueError(f"Unknown action '{act}'. Expected: status, probe_gpu, probe_igpu_npu, resolve_tier, setup_tier2, build_rig.")
 
 
@@ -372,6 +373,58 @@ def speak_in_meeting(
 def approve_queued_speech(utterance_id: str, approve: bool = True, edited_text: str = "") -> str:
     """Approve (synthesize + speak live with lip-sync) or reject a pending utterance in the speech approval queue."""
     return _json(_CONTROLLER.approve_queued_speech(utterance_id, approve=approve, edited_text=edited_text))
+
+
+@mcp.tool()
+def manage_voice_loop(
+    action: str = "status",
+    session_id: str = "",
+    device: str = "GPU.0",
+    tts_mode: str = "fast_kokoro",
+    kokoro_voice: str = "af_heart",
+    system_prompt: str = "",
+    pause_sec: float = 1.05,
+    dry_run: bool = True,
+    confirm: bool = False,
+) -> str:
+    """Manage the sub-2-second real-time Intel `GPU.0` / `NPU` OpenVINO GenAI + Kokoro live voice loop (`action='status'|'start'|'stop'`).
+
+    Runs strictly on Intel Graphics (`GPU.0`, ~410 ms/reply) or Intel AI Boost (`NPU`) with 0% discrete NVIDIA GPU load.
+    `start` defaults to `dry_run=True` preview; pass `dry_run=False, confirm=True` when explicitly authorized.
+    """
+    act = str(action or "status").strip().lower()
+    if act == "status":
+        return _json(_CONTROLLER.voice_loops.status(session_id or None))
+    if act == "stop":
+        if not session_id:
+            raise ValueError("session_id is required to stop a voice loop.")
+        return _json(_CONTROLLER.voice_loops.stop_loop(session_id))
+    if act == "start":
+        if not session_id:
+            raise ValueError("session_id is required to start a live voice loop.")
+        if dry_run or not confirm:
+            return _json(
+                {
+                    "dry_run": True,
+                    "status": "preview",
+                    "session_id": session_id,
+                    "device": device,
+                    "tts_mode": tts_mode,
+                    "kokoro_voice": kokoro_voice,
+                    "message": "Dry-run preview to start the live GPU.0/NPU conversational voice loop. Pass dry_run=False and confirm=True to start.",
+                }
+            )
+        return _json(
+            _CONTROLLER.voice_loops.start_loop(
+                session_id=session_id,
+                device=device,
+                tts_mode=tts_mode,
+                kokoro_voice=kokoro_voice,
+                system_prompt=system_prompt,
+                pause_sec=pause_sec,
+            )
+        )
+    raise ValueError(f"Unknown action '{act}'. Expected: status, start, stop.")
 
 
 @mcp.tool()

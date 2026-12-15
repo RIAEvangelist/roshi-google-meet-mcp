@@ -753,12 +753,14 @@ def ensure_identity_neural_rig(
     *,
     tier: str = "tier2_igpu_npu",
     force: bool = False,
+    ear_twitch: bool | None = None,
+    crop_y: float = 0.14,
     avatars_dir: Path | None = None,
     cache_dir: Path | None = None,
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
 ) -> dict[str, Any]:
-    """Ensure a 15-pose 3D LivePortrait neural rig exists for `identity` (cached by portrait SHA-256)."""
+    """Ensure a multi-pose 3D LivePortrait neural rig exists for `identity` (cached by portrait SHA-256)."""
     iid = str(identity.get("identity_id") or "").strip()
     if not iid:
         raise ValueError("identity_id is required.")
@@ -766,6 +768,7 @@ def ensure_identity_neural_rig(
     if not avatar_raw or not Path(avatar_raw).expanduser().is_file():
         return {"ok": False, "error": f"No canonical portrait file found for identity '{iid}'."}
 
+    want_ears = bool(identity.get("ear_twitch", False)) if ear_twitch is None else bool(ear_twitch)
     src = Path(avatar_raw).expanduser().resolve()
     rig_dir = ensure_private_dir(get_neural_rig_dir(iid, avatars_dir=avatars_dir))
     manifest_path = rig_dir / "rig_manifest.json"
@@ -776,10 +779,11 @@ def ensure_identity_neural_rig(
             existing = json.loads(manifest_path.read_text(encoding="utf-8"))
             frames = existing.get("frames") or {}
             if (
-                existing.get("rig_version") == "0.3.0"
+                existing.get("rig_version") in ("0.3.0", "0.4.0")
                 and existing.get("source_sha256") == src_sha
                 and int(existing.get("width") or 0) == int(width)
                 and int(existing.get("height") or 0) == int(height)
+                and (not want_ears or bool(existing.get("ear_twitch", False)))
                 and frames
                 and all((rig_dir / f"{k}.jpg").is_file() for k in frames.keys())
             ):
@@ -815,7 +819,11 @@ def ensure_identity_neural_rig(
         str(int(width)),
         "--height",
         str(int(height)),
+        "--crop-y",
+        str(float(crop_y)),
     ]
+    if want_ears:
+        cmd.append("--ear-twitch")
     if force:
         cmd.append("--force")
 

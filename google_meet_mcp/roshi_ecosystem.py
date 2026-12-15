@@ -175,16 +175,42 @@ def synthesize_via_speech_daemon(
     output_path: Path,
     audio_format: str = "wav",
     speed: float = 1.0,
+    fast_kokoro: bool = False,
+    kokoro_voice: str = "af_heart",
 ) -> dict[str, Any]:
     """Synthesize speech locally via `roshi-speech-mcp` trigger daemon (`https://roshi.speech.local/`).
 
-    Tries the OpenAI-compatible `/v1/audio/speech` endpoint first, then `/generate`.
+    When `fast_kokoro=True`, uses ultra-fast zero-RTX Kokoro-82M ONNX (`/v1/audio/speech`, ~650 ms,
+    0% discrete GPU load) for real-time live Meet voice loops. Otherwise prefers `/generate` with
+    the AI identity's locked `voice_profile`, falling back cleanly to `/v1/audio/speech`.
     """
     clean_text = (text or "").strip()
     if not clean_text:
         return {"ok": False, "error": "Text is empty."}
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 0. Fast zero-RTX Kokoro-82M path for real-time live voice loops (~650 ms, 0% RTX load!)
+    if fast_kokoro:
+        fast_payload: dict[str, Any] = {
+            "model": "kokoro",
+            "engine": "kokoro",
+            "input": clean_text,
+            "voice": str(kokoro_voice or "af_heart"),
+            "response_format": audio_format,
+            "speed": float(speed),
+        }
+        raw_bytes, ctype = _http_bytes("POST", f"{SPEECH_DAEMON_URL}/v1/audio/speech", payload=fast_payload, timeout=15.0)
+        if raw_bytes and len(raw_bytes) > 44:
+            output_path.write_bytes(raw_bytes)
+            return {
+                "ok": True,
+                "source": "roshi-speech-mcp:kokoro_fast",
+                "output_path": str(output_path),
+                "voice_profile": str(kokoro_voice or "af_heart"),
+                "content_type": ctype,
+                "audio_format": audio_format,
+            }
 
     # 1. Try roshi-speech-mcp native /generate endpoint (supports voice_profile directly)
     gen_payload: dict[str, Any] = {

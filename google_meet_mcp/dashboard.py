@@ -284,9 +284,10 @@ STUDIO_HTML = r"""<!DOCTYPE html>
             </div>
             <div class="stage-controls">
               <button class="btn primary" id="testSpeakBtn">▶ Test Lip-Sync</button>
-              <button class="btn" id="previewHandBtn">✋ Hand Preview</button>
+              <button class="btn" id="previewHandBtn">✋ Hand</button>
+              <button class="btn" id="previewEarBtn">🦊 Ear Twitch</button>
               <button class="btn" id="prepAvatarBtn">Prep Avatar</button>
-              <button class="btn cyan" id="buildRigBtn" title="Build 15-pose LivePortrait 3D Neural Rig on Intel iGPU / NPU (0% discrete GPU)">✨ Build Neural Rig</button>
+              <button class="btn cyan" id="buildRigBtn" title="Build multi-pose LivePortrait 3D Neural Rig on Intel iGPU / NPU (0% discrete GPU)">✨ Build Neural Rig</button>
             </div>
           </div>
 
@@ -322,6 +323,8 @@ STUDIO_HTML = r"""<!DOCTYPE html>
               <button class="btn" onclick="doAction('camera_on')">📷 Cam On</button>
               <button class="btn" onclick="doAction('camera_off')">Cam Off</button>
               <button class="btn danger" onclick="doAction('stop_speaking')">⏹ Stop</button>
+              <button class="btn cyan" id="startVoiceLoopBtn" title="Start sub-2s live voice loop on Intel GPU 0 / NPU + Kokoro TTS (0% RTX)">⚡ Voice Loop (GPU 0/NPU)</button>
+              <button class="btn" id="stopVoiceLoopBtn" style="display:none;">⏹ Stop Loop</button>
             </div>
             <div class="stage-controls">
               <span class="muted" style="align-self:center;">React:</span>
@@ -496,6 +499,9 @@ const S = {
   rigIdleStartMs: Date.now(),
   rigIdleDurMs: 900,
   rigNextIdleMs: Date.now() + 2400,
+  earTwitchStartMs: 0,
+  earTwitchKey: '',
+  nextEarTwitchMs: Date.now() + 4500,
   rigMaskCanvas: null,
   rigMaskCtx: null,
   previewSpeakingUntil: 0,
@@ -656,13 +662,31 @@ function startAvatarPreview() {
       ctx.globalAlpha = 1.0; ctx.drawImage(fromImg, 0, 0, w, h);
       if (toImg !== fromImg && ease > 0.005) { ctx.globalAlpha = ease; ctx.drawImage(toImg, 0, 0, w, h); ctx.globalAlpha = 1.0; }
 
-      if (now > S.nextBlink) { S.blinkStartMs = now; S.nextBlink = now + 3000 + Math.random() * 3000; }
+      const atN = (S.rigIdleTo === 'neutral' && (S.rigIdleFrom === 'neutral' || rt >= 0.98));
+      if (now > S.nextBlink && atN) { S.blinkStartMs = now; S.nextBlink = now + 3000 + Math.random() * 3000; }
       const be = S.blinkStartMs ? (now - S.blinkStartMs) : 9999;
-      if (be >= 0 && be < 190 && imgs.blink_closed) {
+      if (atN && be >= 0 && be < 190 && imgs.blink_closed) {
         const ph = Math.sin((be / 190.0) * Math.PI);
         if (imgs.blink_half) { ctx.globalAlpha = Math.min(1, ph / 0.55); ctx.drawImage(imgs.blink_half, 0, 0, w, h); }
         if (ph >= 0.4) { ctx.globalAlpha = Math.min(1, (ph - 0.35) / 0.65); ctx.drawImage(imgs.blink_closed, 0, 0, w, h); }
         ctx.globalAlpha = 1.0;
+      }
+      const ek = ['ear_twitch_l','ear_twitch_r','ear_perk'].filter(k => imgs[k]);
+      if (atN && ek.length) {
+        if (now >= S.nextEarTwitchMs) {
+          S.earTwitchKey = ek[Math.floor(Math.random() * ek.length)];
+          S.earTwitchStartMs = now;
+          S.nextEarTwitchMs = now + 5000 + Math.random() * 5000;
+        }
+        const ee = S.earTwitchStartMs ? (now - S.earTwitchStartMs) : 9999;
+        const ed = S.earTwitchKey === 'ear_perk' ? 420 : 240;
+        if (ee >= 0 && ee < ed && imgs[S.earTwitchKey]) {
+          ctx.save();
+          ctx.beginPath(); ctx.rect(0, 0, w, Math.round(h * 0.34)); ctx.clip();
+          ctx.globalAlpha = Math.pow(Math.sin((ee / ed) * Math.PI), 0.75);
+          ctx.drawImage(imgs[S.earTwitchKey], 0, 0, w, h);
+          ctx.restore();
+        }
       }
       if (speaking) {
         const seq = ['vis_mm','vis_oh','vis_aa_mid','vis_ee','vis_aa_wide','vis_oh'];
@@ -1024,6 +1048,42 @@ document.getElementById('testSpeakBtn').onclick = () => {
 document.getElementById('previewHandBtn').onclick = () => {
   S.previewHandRaised = !S.previewHandRaised;
 };
+document.getElementById('previewEarBtn').onclick = () => {
+  const ek = ['ear_twitch_l','ear_twitch_r','ear_perk'].filter(k => S.rigImages[k]);
+  if (!ek.length) { logStatus('Build Neural Rig with ear_twitch enabled to preview ear flicks.'); return; }
+  S.rigIdleTo = 'neutral'; S.rigIdleFrom = 'neutral';
+  S.earTwitchKey = ek[Math.floor(Math.random() * ek.length)];
+  S.earTwitchStartMs = Date.now();
+  logStatus('Triggered ear animation: ' + S.earTwitchKey);
+};
+document.getElementById('startVoiceLoopBtn').onclick = async () => {
+  if (!S.selectedSessionId) { logStatus('Join or select an active Meet session first.'); return; }
+  setLoading(true, 'Loading OpenVINO GenAI on Intel GPU 0 / NPU (0% RTX)…');
+  try {
+    const res = await api('/api/v1/meetings/' + encodeURIComponent(S.selectedSessionId) + '/voice-loop', {
+      method: 'POST', body: JSON.stringify({ action: 'start', device: 'GPU.0', tts_mode: 'fast_kokoro', confirm: true })
+    });
+    if (res.running) {
+      document.getElementById('startVoiceLoopBtn').style.display = 'none';
+      document.getElementById('stopVoiceLoopBtn').style.display = '';
+      logStatus('Live Voice Loop ACTIVE on ' + res.active_device + ' + Kokoro TTS (loaded in ' + res.load_sec + 's, 0% RTX load!).');
+    } else {
+      logStatus('Voice Loop error: ' + (res.error || res.status));
+    }
+  } catch (e) { logStatus('Voice Loop error: ' + e.message); }
+  finally { setLoading(false); }
+};
+document.getElementById('stopVoiceLoopBtn').onclick = async () => {
+  if (!S.selectedSessionId) return;
+  try {
+    await api('/api/v1/meetings/' + encodeURIComponent(S.selectedSessionId) + '/voice-loop', {
+      method: 'POST', body: JSON.stringify({ action: 'stop' })
+    });
+    document.getElementById('stopVoiceLoopBtn').style.display = 'none';
+    document.getElementById('startVoiceLoopBtn').style.display = '';
+    logStatus('Live Voice Loop stopped.');
+  } catch (e) { logStatus('Stop error: ' + e.message); }
+};
 document.getElementById('prepAvatarBtn').onclick = async () => {
   if (!S.selectedIdentityId) { logStatus('Select an AI identity first.'); return; }
   setLoading(true, 'Preparing avatar cache…');
@@ -1372,6 +1432,11 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
                 self._send_json({"meetings": self.controller.vault.list_meetings(status=status_filter, limit=60)})
                 return
 
+            if path.startswith("/api/v1/meetings/") and path.endswith("/voice-loop"):
+                sid = urllib.parse.unquote(path[len("/api/v1/meetings/") : -len("/voice-loop")].strip("/"))
+                self._send_json(self.controller.voice_loops.status(sid))
+                return
+
             if path.startswith("/api/v1/meetings/"):
                 sid = urllib.parse.unquote(path[len("/api/v1/meetings/") :].strip("/"))
                 meeting = self.controller.vault.get_meeting(sid)
@@ -1572,6 +1637,25 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
                     dry_run=bool(body.get("dry_run", True)),
                     confirm_join=bool(body.get("confirm_join", False)),
                 )
+                self._send_json(res)
+                return
+
+            if path.startswith("/api/v1/meetings/") and path.endswith("/voice-loop"):
+                sid = urllib.parse.unquote(path[len("/api/v1/meetings/") : -len("/voice-loop")].strip("/"))
+                act = str(body.get("action") or "status").strip().lower()
+                if act == "start":
+                    res = self.controller.voice_loops.start_loop(
+                        session_id=sid,
+                        device=str(body.get("device") or "GPU.0"),
+                        tts_mode=str(body.get("tts_mode") or "fast_kokoro"),
+                        kokoro_voice=str(body.get("kokoro_voice") or "af_heart"),
+                        system_prompt=str(body.get("system_prompt") or ""),
+                        pause_sec=float(body.get("pause_sec") or 1.05),
+                    )
+                elif act == "stop":
+                    res = self.controller.voice_loops.stop_loop(sid)
+                else:
+                    res = self.controller.voice_loops.status(sid)
                 self._send_json(res)
                 return
 

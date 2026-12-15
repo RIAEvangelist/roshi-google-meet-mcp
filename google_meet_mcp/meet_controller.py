@@ -47,6 +47,7 @@ from .twin_bridge_client import (
     get_twin_bridge_status,
 )
 from .vault import MeetVault
+from .voice_loop import MeetVoiceLoopManager
 
 _LOCK = threading.Lock()
 _MEET_CODE_RE = re.compile(r"([a-z]{3}-[a-z]{4}-[a-z]{3})", re.IGNORECASE)
@@ -129,6 +130,7 @@ class MeetController:
         self.avatars_dir = avatars_dir
         self.audio_dir = audio_dir
         self._active_tabs: dict[str, dict[str, Any]] = {}
+        self.voice_loops = MeetVoiceLoopManager(self)
 
     def _policy(self) -> MeetPolicy:
         return load_policy(self.config_dir)
@@ -608,6 +610,10 @@ class MeetController:
         meeting = self.vault.get_meeting(session_id)
         if not meeting:
             raise KeyError(f"Unknown session_id: {session_id}")
+        try:
+            self.voice_loops.stop_loop(session_id)
+        except Exception:
+            pass
         leave_res: Any = {}
         with _LOCK:
             handle = self._active_tabs.pop(session_id, None)

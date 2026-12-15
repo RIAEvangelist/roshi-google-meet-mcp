@@ -25,7 +25,7 @@ from typing import Any
 
 MEET_BRIDGE_BOOTSTRAP_JS = r"""
 (function(cfg) {
-  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.3.1') {
+  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.4.0') {
     window.__roshiMeetBridge.updateConfig(cfg);
     return { installed: true, reused: true, sessionId: window.__roshiMeetBridge.cfg.sessionId };
   }
@@ -78,6 +78,10 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
     rigIdleDurMs: 650,
     rigNextIdleMs: Date.now() + 2600,
     rigPathQueue: [],
+    earTwitchStartMs: 0,
+    earTwitchDurMs: 240,
+    earTwitchKey: '',
+    nextEarTwitchMs: Date.now() + 4500,
     rigCurViseme: 'vis_sil',
     rigPrevViseme: 'vis_sil',
     rigVisMix: 1.0,
@@ -313,6 +317,30 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
         ctx.drawImage(imgs.blink_closed, 0, 0, w, h);
       }
       ctx.globalAlpha = 1.0;
+    }
+
+    // 2b. Optional attentive ear-twitch / ear-perk micro-animation (clipped strictly to top ear strip so blinks & mouth stay untouched!)
+    const earKeys = ['ear_twitch_l', 'ear_twitch_r', 'ear_perk'].filter(k => imgs[k]);
+    if (atNeutral && earKeys.length) {
+      if (now >= state.nextEarTwitchMs) {
+        state.earTwitchKey = earKeys[Math.floor(Math.random() * earKeys.length)];
+        state.earTwitchStartMs = now;
+        state.earTwitchDurMs = state.earTwitchKey === 'ear_perk' ? 420 : 240;
+        state.nextEarTwitchMs = now + 5200 + Math.floor(Math.random() * 5800);
+      }
+      const eElapsed = state.earTwitchStartMs ? (now - state.earTwitchStartMs) : 9999;
+      const eDur = state.earTwitchDurMs || 240;
+      if (eElapsed >= 0 && eElapsed < eDur && imgs[state.earTwitchKey]) {
+        // Quick snappy fox-ear flick curve (sin^0.8) clipped cleanly to upper 34% (ears only!)
+        const eAlpha = Math.pow(Math.sin((eElapsed / eDur) * Math.PI), 0.75);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, w, Math.round(h * 0.34));
+        ctx.clip();
+        ctx.globalAlpha = Math.max(0, Math.min(1, eAlpha));
+        ctx.drawImage(imgs[state.earTwitchKey], 0, 0, w, h);
+        ctx.restore();
+      }
     }
 
     // 3. Real-time 24 FPS 3D neural viseme lip-sync (feathered lower-face blend, silky smooth!)
@@ -754,7 +782,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
   }
 
   const bridge = {
-    version: '0.3.1',
+    version: '0.4.0',
     cfg: state.cfg,
     updateConfig(nextCfg) {
       Object.assign(state.cfg, nextCfg || {});
@@ -838,6 +866,15 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       state.speaking = false;
       updateOverlayStatus('Connected');
       return { stopped: true };
+    },
+    triggerEarPerk(kind) {
+      const want = kind || (state.rigImages.ear_perk ? 'ear_perk' : (state.rigImages.ear_twitch_l ? 'ear_twitch_l' : ''));
+      if (!want || !state.rigImages[want]) return { triggered: false };
+      state.earTwitchKey = want;
+      state.earTwitchStartMs = Date.now();
+      state.earTwitchDurMs = want === 'ear_perk' ? 480 : 250;
+      state.nextEarTwitchMs = Date.now() + 5500 + Math.floor(Math.random() * 5000);
+      return { triggered: true, kind: want };
     },
     muteTabSpeakers(muted) {
       let n = 0;
