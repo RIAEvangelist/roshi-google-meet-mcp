@@ -140,21 +140,38 @@ class MeetController:
             )
         return ident
 
-    def _connect_bridge_for_identity(self, identity: dict[str, Any]) -> TwinBridgeClient:
+    def _connect_bridge_for_identity(self, identity: dict[str, Any], target_url: str = "https://meet.google.com/") -> TwinBridgeClient:
         browser_id = str(identity.get("browser_id") or "chrome").strip().lower()
         profile_dir = str(identity.get("profile_directory") or "").strip() or None
+        email = str(identity.get("email") or "").strip() or None
         session = ensure_twin_bridge_session(
+            target_url,
             browser_id=browser_id,
             profile_directory=profile_dir,
+            account_hint=email,
             mcp_id=SERVICE_ID,
             raise_if_installed=True,
         )
+        if not session:
+            raise TwinBridgeInstalledButUnavailableError(
+                f"TWiN's Bridge session not ready for {browser_id} ({profile_dir or email or 'default'})."
+            )
         return TwinBridgeClient(
             session_id=str(session.get("session_id") or ""),
             browser_id=browser_id,
-            profile_directory=profile_dir,
+            profile_directory=profile_dir or "",
+            account_hint=email or "",
             mcp_id=SERVICE_ID,
         )
+
+    @staticmethod
+    def _eval_tab(client: TwinBridgeClient, tab_id: int, js_expr: str, *, timeout: float = 12.0) -> Any:
+        res = client.dispatch(
+            "cdp.evaluate",
+            {"tabId": int(tab_id), "expression": js_expr, "awaitPromise": True},
+            timeout=timeout,
+        )
+        return (res or {}).get("value") if isinstance(res, dict) else res
 
     def _eval_session(self, session_id: str, js_expr: str, *, timeout: float = 12.0) -> Any:
         with _LOCK:
@@ -163,7 +180,7 @@ class MeetController:
             return {"offline_session": True, "note": "No live browser tab attached to this session_id."}
         client: TwinBridgeClient = handle["client"]
         tab_id = int(handle["tab_id"])
-        return client.eval_js(tab_id, js_expr, timeout=timeout)
+        return self._eval_tab(client, tab_id, js_expr, timeout=timeout)
 
     def doctor(self) -> dict[str, Any]:
         pol = self._policy()
@@ -285,7 +302,7 @@ class MeetController:
 
         # Open tab via TWiN's Bridge in the AI's exact Chrome profile
         try:
-            client = self._connect_bridge_for_identity(ident)
+            client = self._connect_bridge_for_identity(ident, target_url=url)
             tab_info, _ = client.ensure_tab(
                 url,
                 match_prefixes=[f"https://meet.google.com/{code}"],
@@ -309,13 +326,13 @@ class MeetController:
                     "participationMode": eff_mode,
                 }
             )
-            boot_res = client.eval_js(tab_id, boot_js, timeout=15.0)
-            join_res = client.eval_js(tab_id, "window.__roshiMeetBridge.action('join')", timeout=10.0)
+            boot_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0)
+            join_res = self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('join')", timeout=10.0)
             if preview["muted"]:
-                client.eval_js(tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0)
+                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0)
             if not preview["camera_on"]:
-                client.eval_js(tab_id, "window.__roshiMeetBridge.action('camera_off')", timeout=5.0)
-            client.eval_js(tab_id, "window.__roshiMeetBridge.action('toggle_captions')", timeout=5.0)
+                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('camera_off')", timeout=5.0)
+            self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('toggle_captions')", timeout=5.0)
 
             with _LOCK:
                 self._active_tabs[sid] = {
@@ -424,19 +441,21 @@ class MeetController:
         try:
             import time
 
-            client = self._connect_bridge_for_identity(ident)
+            client = self._connect_bridge_for_identity(ident, target_url="https://meet.google.com/new")
             tab_info, _ = client.ensure_tab(
                 "https://meet.google.com/new",
                 match_prefixes=["__always_new_meet__"],
                 activate=True,
-                force_new=True,
                 timeout=25.0,
             )
             tab_id = int(tab_info["id"])
             live_url = ""
             code = ""
-            for _ in range(16):
-                cur = str(client.eval_js(tab_id, "location.href", timeout=5.0) or "")
+            for _ in range(20):
+                cur = str(
+                    self._eval_tab(client, tab_id, "(location.href || '') + ' ' + (document.title || '')", timeout=5.0)
+                    or ""
+                )
                 m = _MEET_CODE_RE.search(cur)
                 if m:
                     code = m.group(1).lower()
@@ -445,7 +464,7 @@ class MeetController:
                 time.sleep(0.5)
             if not code:
                 code = f"new-{uuid.uuid4().hex[:6]}"
-                live_url = str(client.eval_js(tab_id, "location.href", timeout=5.0) or "https://meet.google.com/new")
+                live_url = str(self._eval_tab(client, tab_id, "location.href", timeout=5.0) or "https://meet.google.com/new")
 
             meeting_rec = self.vault.create_meeting(
                 meeting_code=code,
@@ -479,12 +498,12 @@ class MeetController:
                     "participationMode": eff_mode,
                 }
             )
-            boot_res = client.eval_js(tab_id, boot_js, timeout=15.0)
+            boot_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0)
             if preview["muted"]:
-                client.eval_js(tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0)
+                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0)
             if not preview["camera_on"]:
-                client.eval_js(tab_id, "window.__roshiMeetBridge.action('camera_off')", timeout=5.0)
-            client.eval_js(tab_id, "window.__roshiMeetBridge.action('toggle_captions')", timeout=5.0)
+                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('camera_off')", timeout=5.0)
+            self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('toggle_captions')", timeout=5.0)
 
             with _LOCK:
                 self._active_tabs[sid] = {
@@ -531,7 +550,8 @@ class MeetController:
             try:
                 client: TwinBridgeClient = handle["client"]
                 tab_id = int(handle["tab_id"])
-                leave_res = client.eval_js(
+                leave_res = self._eval_tab(
+                    client,
                     tab_id,
                     "(() => { const r = window.__roshiMeetBridge ? window.__roshiMeetBridge.action('leave') : {}; if (window.__roshiMeetBridge) window.__roshiMeetBridge.detach(); return r; })()",
                     timeout=8.0,

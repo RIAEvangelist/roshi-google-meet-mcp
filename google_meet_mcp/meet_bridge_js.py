@@ -25,7 +25,7 @@ from typing import Any
 
 MEET_BRIDGE_BOOTSTRAP_JS = r"""
 (function(cfg) {
-  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.1.0') {
+  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.2.1') {
     window.__roshiMeetBridge.updateConfig(cfg);
     return { installed: true, reused: true, sessionId: window.__roshiMeetBridge.cfg.sessionId };
   }
@@ -42,6 +42,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       height: 360,
       fps: 20,
       aiDisclosure: true,
+      canvasTextBadges: false,
       bargeInAutoMute: true,
       participationMode: 'whisper_approval',
     }, cfg || {}),
@@ -182,16 +183,6 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
           ctx.ellipse(mx, my, rx, ry, 0, 0, Math.PI * 2);
           ctx.fill();
         }
-
-        // Natural blink micro-dim every ~3-5s
-        if (now > state.nextBlinkMs) {
-          state.blinkUntilMs = now + 120;
-          state.nextBlinkMs = now + 2800 + Math.floor(Math.random() * 2600);
-        }
-        if (now < state.blinkUntilMs) {
-          ctx.fillStyle = 'rgba(8, 16, 28, 0.22)';
-          ctx.fillRect(-w * 0.22, -h * 0.09, w * 0.44, h * 0.045);
-        }
         ctx.restore();
       } else {
         // Crisp stylized monogram avatar when no portrait path is set yet
@@ -237,8 +228,8 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       }
     }
 
-    // Honest AI identity badge (bottom-left)
-    if (state.cfg.aiDisclosure) {
+    // Optional canvas text badges (OFF by default — Google Meet renders native un-mirrored name & hand-raise pills!)
+    if (state.cfg.canvasTextBadges && state.cfg.aiDisclosure) {
       ctx.save();
       const label = state.cfg.displayName + (state.cfg.aiBadge ? ' · ' + state.cfg.aiBadge : '');
       ctx.font = '600 13px system-ui, sans-serif';
@@ -255,8 +246,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       ctx.restore();
     }
 
-    // Raised Hand badge (top-right)
-    if (state.handRaised) {
+    if (state.cfg.canvasTextBadges && state.handRaised) {
       ctx.save();
       ctx.fillStyle = 'rgba(212, 168, 83, 0.92)';
       ctx.fillRect(w - 134, 12, 122, 28);
@@ -280,6 +270,8 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return false;
     if (state.origGetUserMedia) return true;
     state.origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+
+    // 1. Virtual camera + virtual microphone stream via Canvas + Web Audio API
     navigator.mediaDevices.getUserMedia = async function(constraints) {
       const wantVideo = !!(constraints && constraints.video);
       const wantAudio = !!(constraints && constraints.audio);
@@ -298,6 +290,59 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       }
       return new MediaStream(tracks);
     };
+
+    // 2. Expose virtual avatar camera & mic in enumerateDevices() so Meet never stalls on missing hardware
+    const origEnum = navigator.mediaDevices.enumerateDevices
+      ? navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices)
+      : null;
+    navigator.mediaDevices.enumerateDevices = async function() {
+      const real = origEnum ? await origEnum().catch(() => []) : [];
+      const virtual = [
+        {
+          deviceId: 'roshi-meet-virtual-mic',
+          groupId: 'roshi-meet-virtual',
+          kind: 'audioinput',
+          label: 'Roshi Meet Virtual Mic (' + (state.cfg.displayName || 'AI') + ')',
+          toJSON() { return this; },
+        },
+        {
+          deviceId: 'roshi-meet-virtual-cam',
+          groupId: 'roshi-meet-virtual',
+          kind: 'videoinput',
+          label: 'Roshi Meet Avatar Camera (' + (state.cfg.displayName || 'AI') + ')',
+          toJSON() { return this; },
+        },
+        {
+          deviceId: 'default',
+          groupId: 'roshi-meet-virtual',
+          kind: 'audiooutput',
+          label: 'Default Audio Output',
+          toJSON() { return this; },
+        },
+      ];
+      return virtual.concat(real.filter(d => d && d.deviceId !== 'roshi-meet-virtual-mic' && d.deviceId !== 'roshi-meet-virtual-cam'));
+    };
+
+    // 3. Report camera & microphone permissions as granted for our virtual WebRTC streams
+    if (navigator.permissions && navigator.permissions.query) {
+      const origQuery = navigator.permissions.query.bind(navigator.permissions);
+      navigator.permissions.query = async function(desc) {
+        if (desc && (desc.name === 'camera' || desc.name === 'microphone')) {
+          return {
+            name: desc.name,
+            state: 'granted',
+            onchange: null,
+            addEventListener() {},
+            removeEventListener() {},
+            dispatchEvent() { return false; },
+          };
+        }
+        return origQuery(desc);
+      };
+    }
+
+    // Dispatch devicechange so Meet refreshes its media readiness immediately
+    try { navigator.mediaDevices.dispatchEvent(new Event('devicechange')); } catch (e) {}
     return true;
   }
 
@@ -310,15 +355,25 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
     host.id = 'roshi-agent-control-host';
     host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
     const shadow = host.attachShadow({ mode: 'open' });
-    shadow.innerHTML = `
-      <style>
-        .frame { position:fixed; inset:0; border:3px solid rgba(212,168,83,0.72); box-shadow:inset 0 0 22px rgba(56,189,248,0.28); pointer-events:none; }
-        .pill { position:fixed; top:10px; left:14px; background:rgba(8,16,28,0.9); color:#f8fafc; border:1px solid #d4a853; border-radius:999px; padding:5px 12px; font:600 12px/1.2 system-ui,sans-serif; display:flex; align-items:center; gap:8px; box-shadow:0 6px 20px rgba(0,0,0,0.45); pointer-events:none; }
-        .dot { width:8px; height:8px; border-radius:50%; background:#38bdf8; box-shadow:0 0 8px #38bdf8; }
-      </style>
-      <div class="frame"></div>
-      <div class="pill"><span class="dot"></span><span id="roshi-pill-text">Roshi Meet · Ready</span></div>
-    `;
+    const style = document.createElement('style');
+    style.textContent =
+      '.frame{position:fixed;inset:0;border:3px solid rgba(212,168,83,0.72);box-shadow:inset 0 0 22px rgba(56,189,248,0.28);pointer-events:none;}' +
+      '.pill{position:fixed;top:10px;left:14px;background:rgba(8,16,28,0.9);color:#f8fafc;border:1px solid #d4a853;border-radius:999px;padding:5px 12px;font:600 12px/1.2 system-ui,sans-serif;display:flex;align-items:center;gap:8px;box-shadow:0 6px 20px rgba(0,0,0,0.45);pointer-events:none;}' +
+      '.dot{width:8px;height:8px;border-radius:50%;background:#38bdf8;box-shadow:0 0 8px #38bdf8;}';
+    const frame = document.createElement('div');
+    frame.className = 'frame';
+    const pill = document.createElement('div');
+    pill.className = 'pill';
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    const txt = document.createElement('span');
+    txt.id = 'roshi-pill-text';
+    txt.textContent = 'Roshi Meet · Ready';
+    pill.appendChild(dot);
+    pill.appendChild(txt);
+    shadow.appendChild(style);
+    shadow.appendChild(frame);
+    shadow.appendChild(pill);
     document.documentElement.appendChild(host);
     state.overlayHost = host;
     if (!document.title.startsWith('[Roshi] ')) {
@@ -395,7 +450,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
   }
 
   const bridge = {
-    version: '0.1.0',
+    version: '0.2.1',
     cfg: state.cfg,
     updateConfig(nextCfg) {
       Object.assign(state.cfg, nextCfg || {});
