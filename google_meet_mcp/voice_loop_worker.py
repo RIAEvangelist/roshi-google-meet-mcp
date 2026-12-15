@@ -115,7 +115,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     cfg = ov_genai.GenerationConfig()
     cfg.max_new_tokens = max(16, min(120, int(args.max_tokens)))
-    cfg.do_sample = False
+    cfg.do_sample = True
+    cfg.temperature = 0.65
+    cfg.top_p = 0.9
+    cfg.repetition_penalty = 1.18
 
     # Quick 1-token warmup so the very first live user turn hits warm speed (~410 ms on GPU.0!)
     try:

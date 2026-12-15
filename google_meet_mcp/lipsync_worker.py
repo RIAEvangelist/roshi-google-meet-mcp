@@ -272,47 +272,80 @@ def _estimate_mouth_mask(neutral_rgb: Any, open_rgb: Any, width: int, height: in
 
 
 def _elastic_ear_warp(img_rgb: Any, ears: list[dict[str, float]]) -> Any:
-    """Apply smooth localized rotational/elastic flick around ear hinges (optional avatar accessory/ear motion)."""
+    """Foreground-masked ear rotation/flick over an inpainted static background (0% background warping!)."""
     import cv2
     import numpy as np
 
     h, w = img_rgb.shape[:2]
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    map_x = xx.copy()
-    map_y = yy.copy()
+    out = img_rgb.copy()
     for e in ears:
         hx, hy = float(e["hx"]), float(e["hy"])
         tx, ty = float(e["tx"]), float(e["ty"])
-        rx, ry = float(e.get("rx", w * 0.075)), float(e.get("ry", h * 0.13))
-        ang = np.deg2rad(float(e.get("angle_deg", 0.0)))
-        dx_tip = float(e.get("dx", 0.0))
-        dy_tip = float(e.get("dy", 0.0))
+        bx0 = max(0, int(min(hx, tx) - 42))
+        bx1 = min(w, int(max(hx, tx) + 42))
+        by0 = max(0, int(min(hy, ty) - 28))
+        by1 = min(h, int(max(hy, ty) + 28))
+        if bx1 - bx0 < 16 or by1 - by0 < 16:
+            continue
 
-        cx = hx * 0.35 + tx * 0.65
-        cy = hy * 0.35 + ty * 0.65
-        dist2 = ((xx - cx) / max(1.0, rx)) ** 2 + ((yy - cy) / max(1.0, ry)) ** 2
         ax_x, ax_y = tx - hx, ty - hy
         ax_len = max(1.0, (ax_x * ax_x + ax_y * ax_y) ** 0.5)
-        proj = ((xx - hx) * ax_x + (yy - hy) * ax_y) / (ax_len * ax_len)
-        along = np.clip((proj + 0.08) / 1.08, 0.0, 1.0)
-        along = along * along * (3.0 - 2.0 * along)
-        weight = np.exp(-0.5 * dist2) * along
-        weight = np.where(weight < 0.004, 0.0, weight)
+        nx, ny = -ax_y / ax_len, ax_x / ax_len
+        base_w = float(e.get("base_w", max(18.0, w * 0.052)))
 
-        theta = -ang * weight
-        cos_t = np.cos(theta)
-        sin_t = np.sin(theta)
-        rel_x = map_x - hx
-        rel_y = map_y - hy
-        map_x = hx + rel_x * cos_t - rel_y * sin_t - dx_tip * weight
-        map_y = hy + rel_x * sin_t + rel_y * cos_t - dy_tip * weight
-    return cv2.remap(
-        img_rgb,
-        map_x.astype(np.float32),
-        map_y.astype(np.float32),
-        interpolation=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_REPLICATE,
-    )
+        gc_mask = np.full((by1 - by0, bx1 - bx0), cv2.GC_BGD, dtype=np.uint8)
+        pfg_poly = np.array(
+            [
+                [tx - bx0, ty - by0 - 6],
+                [hx + nx * (base_w + 11) - bx0, hy + ny * (base_w + 11) - by0],
+                [hx - nx * (base_w + 11) - bx0, hy - ny * (base_w + 11) - by0],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillConvexPoly(gc_mask, pfg_poly, cv2.GC_PR_FGD)
+        fg_poly = np.array(
+            [
+                [tx * 0.88 + hx * 0.12 - bx0, ty * 0.88 + hy * 0.12 - by0],
+                [hx + nx * (base_w * 0.48) - bx0, hy + ny * (base_w * 0.48) - by0],
+                [hx - nx * (base_w * 0.48) - bx0, hy - ny * (base_w * 0.48) - by0],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillConvexPoly(gc_mask, fg_poly, cv2.GC_FGD)
+
+        roi = img_rgb[by0:by1, bx0:bx1]
+        bgd_model = np.zeros((1, 65), np.float64)
+        fgd_model = np.zeros((1, 65), np.float64)
+        try:
+            cv2.grabCut(roi, gc_mask, None, bgd_model, fgd_model, 3, cv2.GC_INIT_WITH_MASK)
+            fg_bin = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+        except Exception:
+            fg_bin = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+
+        yy_roi, xx_roi = np.mgrid[by0:by1, bx0:bx1].astype(np.float32)
+        proj = ((xx_roi - hx) * ax_x + (yy_roi - hy) * ax_y) / (ax_len * ax_len)
+        above_hinge = np.clip((proj + 0.05) / 0.25, 0.0, 1.0)
+        fg_bin = (fg_bin.astype(np.float32) * (proj >= -0.05)).astype(np.uint8)
+
+        inpaint_mask = cv2.dilate(fg_bin, np.ones((5, 5), np.uint8), iterations=1)
+        clean_bg_roi = cv2.inpaint(roi, inpaint_mask, 5, cv2.INPAINT_TELEA)
+
+        ang_deg = float(e.get("angle_deg", 0.0))
+        dx_tip = float(e.get("dx", 0.0))
+        dy_tip = float(e.get("dy", 0.0))
+        mat = cv2.getRotationMatrix2D((hx - bx0, hy - by0), -ang_deg, 1.0)
+        mat[0, 2] += dx_tip * 0.4
+        mat[1, 2] += dy_tip * 0.4
+
+        warped_ear = cv2.warpAffine(roi, mat, (bx1 - bx0, by1 - by0), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+        soft_mask = cv2.GaussianBlur(fg_bin.astype(np.float32) / 255.0, (5, 5), 1.1)
+        warped_alpha = cv2.warpAffine(soft_mask, mat, (bx1 - bx0, by1 - by0), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+        orig_fade = cv2.GaussianBlur(fg_bin.astype(np.float32) / 255.0, (5, 5), 1.0) * above_hinge
+        base_comp = roi.astype(np.float32) * (1.0 - orig_fade[..., None]) + clean_bg_roi.astype(np.float32) * orig_fade[..., None]
+        final_alpha = np.clip(warped_alpha * above_hinge, 0.0, 1.0)[..., None]
+        comp = base_comp * (1.0 - final_alpha) + warped_ear.astype(np.float32) * final_alpha
+        out[by0:by1, bx0:bx1] = np.clip(comp, 0, 255).astype(np.uint8)
+    return out
 
 
 def build_neural_avatar_rig(
@@ -485,14 +518,14 @@ def build_neural_avatar_rig(
         sx = float(width) / 480.0
         sy = float(height) / 360.0
         ea = ear_anchors or {}
-        left_e = ea.get("left") or {"hx": 176 * sx, "hy": 103 * sy, "tx": 146 * sx, "ty": 28 * sy, "rx": 36 * sx, "ry": 48 * sy}
-        right_e = ea.get("right") or {"hx": 298 * sx, "hy": 78 * sy, "tx": 322 * sx, "ty": 24 * sy, "rx": 32 * sx, "ry": 42 * sy}
+        left_e = ea.get("left") or {"hx": 176 * sx, "hy": 103 * sy, "tx": 146 * sx, "ty": 26 * sy, "base_w": 26 * sx}
+        right_e = ea.get("right") or {"hx": 298 * sx, "hy": 78 * sy, "tx": 325 * sx, "ty": 16 * sy, "base_w": 22 * sx}
         ear_variants = [
-            ("ear_twitch_l", [{**left_e, "angle_deg": -8.5, "dx": -3.2 * sx, "dy": 3.2 * sy}]),
-            ("ear_twitch_r", [{**right_e, "angle_deg": 8.5, "dx": 3.2 * sx, "dy": 2.8 * sy}]),
+            ("ear_twitch_l", [{**left_e, "angle_deg": -7.5, "dx": -2.0 * sx, "dy": 2.0 * sy}]),
+            ("ear_twitch_r", [{**right_e, "angle_deg": 7.5, "dx": 2.0 * sx, "dy": 2.0 * sy}]),
             ("ear_perk", [
-                {**left_e, "angle_deg": 6.0, "dx": 1.8 * sx, "dy": -3.2 * sy},
-                {**right_e, "angle_deg": -6.0, "dx": -1.8 * sx, "dy": -2.8 * sy},
+                {**left_e, "angle_deg": 5.5, "dx": 1.0 * sx, "dy": -2.0 * sy},
+                {**right_e, "angle_deg": -5.5, "dx": -1.0 * sx, "dy": -1.8 * sy},
             ]),
         ]
         for ename, espec in ear_variants:

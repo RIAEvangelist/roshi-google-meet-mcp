@@ -273,6 +273,19 @@ class LiveVoiceLoopSession:
         except Exception:
             pass
 
+        # Execute natural voice-triggered Meet actions when explicitly asked aloud!
+        low = text.lower()
+        if "raise your hand" in low or "raising your hand" in low:
+            try:
+                self.controller.meeting_action(self.session_id, "raise_hand")
+            except Exception:
+                pass
+        elif "lower your hand" in low or "put your hand down" in low:
+            try:
+                self.controller.meeting_action(self.session_id, "lower_hand")
+            except Exception:
+                pass
+
         llm_res = self._ask_llm(speaker, text)
         if not llm_res.get("ok") or not str(llm_res.get("reply") or "").strip():
             self.status = "listening"
@@ -308,6 +321,7 @@ class LiveVoiceLoopSession:
             self.session_id,
             f"window.__roshiMeetBridge ? window.__roshiMeetBridge.playAudioBase64({json.dumps(b64)}, 'audio/mpeg', {json.dumps(timeline)}) : {{error:'bridge_not_loaded'}}",
             timeout=15.0,
+            user_gesture=True,
         )
         self.last_total_ms = int((time.perf_counter() - t0) * 1000)
         self.turns_count += 1

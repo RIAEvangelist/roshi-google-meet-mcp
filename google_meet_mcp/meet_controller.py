@@ -169,7 +169,33 @@ class MeetController:
         )
 
     @staticmethod
-    def _eval_tab(client: TwinBridgeClient, tab_id: int, js_expr: str, *, timeout: float = 12.0) -> Any:
+    def _eval_tab(
+        client: TwinBridgeClient,
+        tab_id: int,
+        js_expr: str,
+        *,
+        timeout: float = 12.0,
+        user_gesture: bool = False,
+    ) -> Any:
+        if user_gesture:
+            try:
+                res = client.dispatch(
+                    "cdp.command",
+                    {
+                        "tabId": int(tab_id),
+                        "method": "Runtime.evaluate",
+                        "params": {
+                            "expression": js_expr,
+                            "awaitPromise": True,
+                            "returnByValue": True,
+                            "userGesture": True,
+                        },
+                    },
+                    timeout=timeout,
+                )
+                return (((res or {}).get("result") or {}).get("result") or {}).get("value")
+            except Exception:
+                pass
         res = client.dispatch(
             "cdp.evaluate",
             {"tabId": int(tab_id), "expression": js_expr, "awaitPromise": True},
@@ -177,14 +203,38 @@ class MeetController:
         )
         return (res or {}).get("value") if isinstance(res, dict) else res
 
-    def _eval_session(self, session_id: str, js_expr: str, *, timeout: float = 12.0) -> Any:
+    @staticmethod
+    def _unlock_tab_audio(client: TwinBridgeClient, tab_id: int) -> None:
+        """Send a trusted Chrome mouse gesture via CDP so Web Audio `AudioContext` transitions out of `suspended`."""
+        try:
+            for ev_type in ("mousePressed", "mouseReleased"):
+                client.dispatch(
+                    "cdp.command",
+                    {
+                        "tabId": int(tab_id),
+                        "method": "Input.dispatchMouseEvent",
+                        "params": {"type": ev_type, "x": 28, "y": 140, "button": "left", "clickCount": 1},
+                    },
+                    timeout=5.0,
+                )
+        except Exception:
+            pass
+
+    def _eval_session(
+        self,
+        session_id: str,
+        js_expr: str,
+        *,
+        timeout: float = 12.0,
+        user_gesture: bool = False,
+    ) -> Any:
         with _LOCK:
             handle = self._active_tabs.get(session_id)
         if not handle:
             return {"offline_session": True, "note": "No live browser tab attached to this session_id."}
         client: TwinBridgeClient = handle["client"]
         tab_id = int(handle["tab_id"])
-        return self._eval_tab(client, tab_id, js_expr, timeout=timeout)
+        return self._eval_tab(client, tab_id, js_expr, timeout=timeout, user_gesture=user_gesture)
 
     def _push_neural_rig_to_tab(
         self,
@@ -389,9 +439,10 @@ class MeetController:
                     "participationMode": eff_mode,
                 }
             )
-            boot_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0)
+            boot_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0, user_gesture=True)
             rig_res = self._push_neural_rig_to_tab(client, tab_id, ident, tier_info)
-            join_res = self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('join')", timeout=10.0)
+            self._unlock_tab_audio(client, tab_id)
+            join_res = self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('join')", timeout=10.0, user_gesture=True)
             if preview["muted"]:
                 self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0)
             if not preview["camera_on"]:
@@ -563,8 +614,9 @@ class MeetController:
                     "participationMode": eff_mode,
                 }
             )
-            boot_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0)
+            boot_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0, user_gesture=True)
             rig_res = self._push_neural_rig_to_tab(client, tab_id, ident, tier_info)
+            self._unlock_tab_audio(client, tab_id)
             if preview["muted"]:
                 self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0)
             if not preview["camera_on"]:
@@ -802,6 +854,7 @@ class MeetController:
             sid,
             f"window.__roshiMeetBridge ? window.__roshiMeetBridge.playAudioBase64({json.dumps(b64)}, {json.dumps(mime)}, {json.dumps(timeline)}) : {{error:'bridge_not_loaded'}}",
             timeout=20.0,
+            user_gesture=True,
         )
         if lower_hand_after:
             meeting = self.vault.get_meeting(sid)
