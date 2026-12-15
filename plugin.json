@@ -1,7 +1,7 @@
 {
   "name": "roshi-google-meet-mcp",
   "displayName": "Roshi's Google Meet MCP",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "100% local multi-AI Google Meet MCP — per-AI Google email/Chrome profile/canonical identity avatar, WebRTC mic & camera injection, raise hand, reactions, live captions, in-call chat, SHA-256 FTS5 vault, and Phase 1 + Phase 2 real-time local lip-sync studio.",
   "author": {
     "name": "RIAEvangelist (Roshi)",

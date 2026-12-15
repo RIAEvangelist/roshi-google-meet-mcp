@@ -25,7 +25,7 @@ from typing import Any
 
 MEET_BRIDGE_BOOTSTRAP_JS = r"""
 (function(cfg) {
-  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.3.0') {
+  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.3.1') {
     window.__roshiMeetBridge.updateConfig(cfg);
     return { installed: true, reused: true, sessionId: window.__roshiMeetBridge.cfg.sessionId };
   }
@@ -75,8 +75,9 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
     rigIdleFrom: 'neutral',
     rigIdleTo: 'neutral',
     rigIdleStartMs: Date.now(),
-    rigIdleDurMs: 1200,
-    rigNextIdleMs: Date.now() + 2400,
+    rigIdleDurMs: 650,
+    rigNextIdleMs: Date.now() + 2600,
+    rigPathQueue: [],
     rigCurViseme: 'vis_sil',
     rigPrevViseme: 'vis_sil',
     rigVisMix: 1.0,
@@ -222,32 +223,59 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
     if (!neutral) return false;
     const level = currentMouthLevel(now);
 
-    // 1. Natural attentive idle micro-pose transitions (calm gaze + subtle listening nods/tilts)
-    if (state.speaking) {
-      // Gently return toward direct eye-contact pose while speaking so neural mouth stays 100% locked
-      if (state.rigIdleTo !== 'neutral') {
+    const curRawT = Math.max(0, Math.min(1, (now - state.rigIdleStartMs) / Math.max(120, state.rigIdleDurMs)));
+
+    // 1. Jitter-free multi-step smooth idle motion paths:
+    //    NEVER snap mid-transition! Always finish current step (curRawT >= 1.0) before advancing along path.
+    if (curRawT >= 1.0) {
+      if (state.speaking) {
+        state.rigPathQueue = [];
+        if (state.rigIdleTo !== 'neutral') {
+          state.rigIdleFrom = state.rigIdleTo;
+          state.rigIdleTo = 'neutral';
+          state.rigIdleStartMs = now;
+          state.rigIdleDurMs = 360;
+        }
+      } else if (state.rigPathQueue && state.rigPathQueue.length > 0) {
+        const nextPose = state.rigPathQueue.shift();
         state.rigIdleFrom = state.rigIdleTo;
-        state.rigIdleTo = 'neutral';
+        state.rigIdleTo = imgs[nextPose] ? nextPose : 'neutral';
         state.rigIdleStartMs = now;
-        state.rigIdleDurMs = 380;
+        state.rigIdleDurMs = 460;
+        if (state.rigPathQueue.length === 0) {
+          state.rigNextIdleMs = now + 2600 + Math.floor(Math.random() * 2800);
+        }
+      } else if (now >= state.rigNextIdleMs) {
+        // Choose a gentle, smooth 2-step path that returns cleanly to neutral (zero jump!)
+        const paths = [];
+        if (imgs.gaze_left_1 && imgs.gaze_left_2) paths.push(['gaze_left_1', 'gaze_left_2', 'gaze_left_2', 'gaze_left_1', 'neutral']);
+        else if (imgs.gaze_left) paths.push(['gaze_left', 'gaze_left', 'neutral']);
+        if (imgs.gaze_right_1 && imgs.gaze_right_2) paths.push(['gaze_right_1', 'gaze_right_2', 'gaze_right_2', 'gaze_right_1', 'neutral']);
+        else if (imgs.gaze_right) paths.push(['gaze_right', 'gaze_right', 'neutral']);
+        if (imgs.nod_1 && imgs.nod_2) paths.push(['nod_1', 'nod_2', 'nod_1', 'neutral']);
+        else if (imgs.nod_down) paths.push(['nod_down', 'neutral']);
+        if (imgs.tilt_left) paths.push(['tilt_left', 'tilt_left', 'neutral']);
+        if (imgs.tilt_right) paths.push(['tilt_right', 'tilt_right', 'neutral']);
+
+        if (paths.length) {
+          state.rigPathQueue = paths[Math.floor(Math.random() * paths.length)].slice();
+          const first = state.rigPathQueue.shift();
+          state.rigIdleFrom = state.rigIdleTo;
+          state.rigIdleTo = first;
+          state.rigIdleStartMs = now;
+          state.rigIdleDurMs = 460;
+        } else {
+          state.rigNextIdleMs = now + 3000;
+        }
       }
-    } else if (now >= state.rigNextIdleMs) {
-      const pool = ['neutral', 'neutral', 'gaze_left', 'gaze_right', 'gaze_up', 'nod_down', 'tilt_left', 'tilt_right']
-        .filter(k => imgs[k]);
-      const pick = pool[Math.floor(Math.random() * pool.length)] || 'neutral';
-      state.rigIdleFrom = state.rigIdleTo;
-      state.rigIdleTo = pick;
-      state.rigIdleStartMs = now;
-      state.rigIdleDurMs = 750 + Math.floor(Math.random() * 450);
-      state.rigNextIdleMs = now + 2400 + Math.floor(Math.random() * 2600);
     }
 
     const rawT = Math.max(0, Math.min(1, (now - state.rigIdleStartMs) / Math.max(120, state.rigIdleDurMs)));
     const easeT = rawT * rawT * (3 - 2 * rawT);
 
-    // Subtle organic breathing micro-scale (keeps frame alive even during pauses)
-    const breath = 1.0 + Math.sin(now / 2300) * 0.005 + (state.speaking ? level.energy * 0.009 : 0);
-    const speakNodY = state.speaking ? Math.sin(now / 260) * level.energy * 1.8 : 0;
+    // Subtle organic breathing micro-scale
+    const breath = 1.0 + Math.sin(now / 2400) * 0.004 + (state.speaking ? level.energy * 0.008 : 0);
+    const speakNodY = state.speaking ? Math.sin(now / 280) * level.energy * 1.5 : 0;
 
     ctx.save();
     ctx.translate(w / 2, h / 2 + speakNodY);
@@ -264,14 +292,15 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       ctx.globalAlpha = 1.0;
     }
 
-    // 2. Smooth 3-stage 3D neural eyelid blink (neutral -> blink_half -> blink_closed -> blink_half -> neutral)
-    if (now >= state.nextBlinkMs) {
+    // 2. Smooth 3-stage 3D neural eyelid blink — ONLY when resting at neutral pose (100% eliminates head-jump jitter!)
+    const atNeutral = (state.rigIdleTo === 'neutral' && (state.rigIdleFrom === 'neutral' || rawT >= 0.98));
+    if (now >= state.nextBlinkMs && atNeutral) {
       state.blinkStartMs = now;
       state.nextBlinkMs = now + 3200 + Math.floor(Math.random() * 3400);
     }
     const bElapsed = state.blinkStartMs ? (now - state.blinkStartMs) : 9999;
-    if (bElapsed >= 0 && bElapsed < 195 && imgs.blink_closed) {
-      const phase = Math.sin((bElapsed / 195.0) * Math.PI); // 0 -> 1 -> 0
+    if (atNeutral && bElapsed >= 0 && bElapsed < 185 && imgs.blink_closed) {
+      const phase = Math.sin((bElapsed / 185.0) * Math.PI);
       if (phase < 0.55 && imgs.blink_half) {
         ctx.globalAlpha = Math.min(1, phase / 0.55);
         ctx.drawImage(imgs.blink_half, 0, 0, w, h);
@@ -725,7 +754,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
   }
 
   const bridge = {
-    version: '0.3.0',
+    version: '0.3.1',
     cfg: state.cfg,
     updateConfig(nextCfg) {
       Object.assign(state.cfg, nextCfg || {});
@@ -776,7 +805,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
     },
     async playAudioBase64(b64, mimeType, visemeTimeline) {
       const ctx = ensureAudioGraph();
-      if (ctx.state === 'suspended') await ctx.resume();
+      if (ctx.state === 'suspended') { ctx.resume().catch(() => {}); }
       bridge.stopSpeaking();
       const bin = atob(b64);
       const bytes = new Uint8Array(bin.length);
@@ -809,6 +838,16 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       state.speaking = false;
       updateOverlayStatus('Connected');
       return { stopped: true };
+    },
+    muteTabSpeakers(muted) {
+      let n = 0;
+      const m = muted !== false;
+      document.querySelectorAll('audio, video').forEach(el => {
+        el.muted = m;
+        if (m) el.volume = 0;
+        n += 1;
+      });
+      return { muted: m, elements: n };
     },
     pushNeuralFrameBase64(jpegB64, ttlMs) {
       const img = new Image();
@@ -884,6 +923,12 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       }
       if (name === 'stop_speaking') {
         return bridge.stopSpeaking();
+      }
+      if (name === 'mute_tab_speakers') {
+        return bridge.muteTabSpeakers(true);
+      }
+      if (name === 'unmute_tab_speakers') {
+        return bridge.muteTabSpeakers(false);
       }
       return { clicked: false, error: 'Unknown action: ' + name };
     },

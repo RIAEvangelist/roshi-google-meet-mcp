@@ -168,27 +168,32 @@ def select_ort_providers(tier: str = "tier2_igpu_npu") -> tuple[list[Any], dict[
     return ["CPUExecutionProvider"], info
 
 
-# 15-pose Neural Avatar Rig specification:
-#   - 9 upper-face / head / eye states (natural saccades, 2-stage realistic neural blinks, listening nods/tilts)
-#   - 6 viseme mouth states at identical base head pose so real-time lower-face compositing is 100% seamless!
+# 16-pose Smooth Multi-Step Neural Avatar Rig specification:
+#   - Calm, natural eye-contact poses with 2-step smooth paths (neutral -> half -> full -> half -> neutral)
+#     so head & eye motion flows like continuous 3D video with ZERO crossfade ghosting or extreme eye roll!
+#   - 2-stage realistic neural blinks (neutral -> blink_half -> blink_closed -> blink_half -> neutral)
+#   - 6 viseme mouth states at identical neutral head pose for seamless 24 FPS lower-face lip-sync!
 NEURAL_RIG_POSES: list[tuple[str, str, dict[str, Any]]] = [
-    # Idle / Eye / Head poses
-    ("neutral",      "idle",   {}),
-    ("blink_half",   "blink",  {"eye_ratio": (0.35, 0.35, 0.16)}),
-    ("blink_closed", "blink",  {"eye_ratio": (0.35, 0.35, 0.0)}),
-    ("gaze_left",    "idle",   {"d_yaw": -5.5, "exp_mods": {11: (-0.015, 0.0, 0.0), 15: (-0.015, 0.0, 0.0)}}),
-    ("gaze_right",   "idle",   {"d_yaw": 4.5,  "exp_mods": {11: (0.010, 0.0, 0.0), 15: (0.010, 0.0, 0.0)}}),
-    ("gaze_up",      "idle",   {"d_pitch": -4.0, "exp_mods": {11: (0.0, -0.010, 0.0), 15: (0.0, -0.010, 0.0)}}),
-    ("nod_down",     "idle",   {"d_pitch": 5.5, "d_roll": 2.0, "exp_mods": {20: (0.0, -0.008, 0.0)}}),
-    ("tilt_left",    "idle",   {"d_roll": -4.5, "d_yaw": -2.5}),
-    ("tilt_right",   "idle",   {"d_roll": 4.5,  "d_yaw": 2.5}),
+    # Base & 3-stage neural blink
+    ("neutral",       "idle",   {}),
+    ("blink_half",    "blink",  {"eye_ratio": (0.35, 0.35, 0.16)}),
+    ("blink_closed",  "blink",  {"eye_ratio": (0.35, 0.35, 0.0)}),
+    # Calm 2-step natural eye/head motion paths (subtle, realistic — never extreme!)
+    ("gaze_left_1",   "idle",   {"d_yaw": -1.8, "exp_mods": {11: (-0.004, 0.0, 0.0), 15: (-0.004, 0.0, 0.0)}}),
+    ("gaze_left_2",   "idle",   {"d_yaw": -3.5, "exp_mods": {11: (-0.007, 0.0, 0.0), 15: (-0.007, 0.0, 0.0)}}),
+    ("gaze_right_1",  "idle",   {"d_yaw": 1.6,  "exp_mods": {11: (0.003, 0.0, 0.0),  15: (0.003, 0.0, 0.0)}}),
+    ("gaze_right_2",  "idle",   {"d_yaw": 3.2,  "exp_mods": {11: (0.006, 0.0, 0.0),  15: (0.006, 0.0, 0.0)}}),
+    ("nod_1",         "idle",   {"d_pitch": 2.0, "d_roll": 0.8, "exp_mods": {20: (0.0, -0.004, 0.0)}}),
+    ("nod_2",         "idle",   {"d_pitch": 4.0, "d_roll": 1.5, "exp_mods": {20: (0.0, -0.007, 0.0)}}),
+    ("tilt_left",     "idle",   {"d_roll": -2.4, "d_yaw": -1.2}),
+    ("tilt_right",    "idle",   {"d_roll": 2.4,  "d_yaw": 1.2}),
     # Viseme mouth states (head pose strictly locked to neutral for zero-seam 24 FPS mouth blending!)
-    ("vis_sil",      "viseme", {}),
-    ("vis_mm",       "viseme", {"lip_ratio": (0.05, 0.02)}),
-    ("vis_ee",       "viseme", {"lip_ratio": (0.05, 0.20), "exp_mods": {19: (0.0, 0.008, 0.0), 20: (0.014, -0.008, 0.0)}}),
-    ("vis_oh",       "viseme", {"lip_ratio": (0.05, 0.32), "exp_mods": {19: (0.0, 0.016, 0.0), 20: (-0.010, 0.006, 0.0)}}),
-    ("vis_aa_mid",   "viseme", {"lip_ratio": (0.05, 0.48), "exp_mods": {19: (0.0, 0.024, 0.0)}}),
-    ("vis_aa_wide",  "viseme", {"lip_ratio": (0.05, 0.66), "exp_mods": {19: (0.0, 0.034, 0.0)}}),
+    ("vis_sil",       "viseme", {}),
+    ("vis_mm",        "viseme", {"lip_ratio": (0.05, 0.02)}),
+    ("vis_ee",        "viseme", {"lip_ratio": (0.05, 0.18), "exp_mods": {19: (0.0, 0.007, 0.0), 20: (0.011, -0.006, 0.0)}}),
+    ("vis_oh",        "viseme", {"lip_ratio": (0.05, 0.30), "exp_mods": {19: (0.0, 0.015, 0.0), 20: (-0.008, 0.005, 0.0)}}),
+    ("vis_aa_mid",    "viseme", {"lip_ratio": (0.05, 0.44), "exp_mods": {19: (0.0, 0.022, 0.0)}}),
+    ("vis_aa_wide",   "viseme", {"lip_ratio": (0.05, 0.60), "exp_mods": {19: (0.0, 0.030, 0.0)}}),
 ]
 
 
