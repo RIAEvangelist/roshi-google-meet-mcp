@@ -33,7 +33,7 @@ from .lipsync_engine import (
     probe_lipsync_capabilities,
     resolve_effective_video_tier,
 )
-from .meet_bridge_js import build_bootstrap_call_js
+from .meet_bridge_js import build_bootstrap_call_js, build_preload_media_hook_js
 from .policy import MeetPolicy, PolicyViolationError, load_policy
 from .roshi_ecosystem import (
     get_ecosystem_status,
@@ -221,6 +221,122 @@ class MeetController:
         except Exception:
             pass
 
+    @classmethod
+    def _list_open_tabs(cls, client: TwinBridgeClient, *, timeout: float = 6.0) -> list[dict[str, Any]]:
+        try:
+            res = client.dispatch("tabs.list", {}, timeout=timeout)
+            tabs = (res or {}).get("tabs") if isinstance(res, dict) else res
+            return [t for t in (tabs or []) if isinstance(t, dict)]
+        except Exception:
+            return []
+
+    def _open_prehooked_meet_tab(
+        self,
+        client: TwinBridgeClient,
+        *,
+        target_url: str,
+        match_prefixes: list[str] | None,
+        boot_js: str,
+        display_name: str = "AI",
+        always_new: bool = False,
+        wait_for_ready_sec: float = 16.0,
+    ) -> tuple[int, dict[str, Any], bool]:
+        """Open or attach to a Google Meet tab with `getUserMedia` hooked BEFORE Meet loads.
+
+        For fresh tabs, opens a clean Meet landing staging tab (`https://meet.google.com/`),
+        registers ONLY the tiny (~2.5 KB) top-frame-only `preload_media_hook_js` via CDP
+        `Page.addScriptToEvaluateOnNewDocument`, navigates to `target_url`, waits for the
+        pre-join/in-call UI to finish loading, and then evaluates the full `boot_js` which
+        seamlessly attaches to the live `window.__roshiMeetMedia` canvas + masterAudioBus.
+        """
+        import time
+
+        if not always_new and match_prefixes:
+            for t in self._list_open_tabs(client):
+                t_url = str(t.get("url") or "")
+                t_status = str(t.get("status") or "").lower()
+                if t_status == "unloaded":
+                    continue
+                if any(t_url.startswith(p) for p in match_prefixes):
+                    tab_id = int(t["id"])
+                    try:
+                        client.ensure_tab(
+                            target_url,
+                            match_prefixes=match_prefixes,
+                            activate=True,
+                            timeout=15.0,
+                        )
+                    except Exception:
+                        pass
+                    boot_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0, user_gesture=True)
+                    return tab_id, (boot_res if isinstance(boot_res, dict) else {"installed": True, "reused": True}), True
+
+        # Fresh tab: stage on meet.google.com landing page, install tiny document_start media hook, then navigate
+        tab_info, _ = client.ensure_tab(
+            "https://meet.google.com/",
+            match_prefixes=["__roshi_meet_preload_staging__"],
+            activate=True,
+            timeout=25.0,
+        )
+        tab_id = int(tab_info["id"])
+        preloaded = False
+        preload_js = build_preload_media_hook_js(display_name=display_name)
+        try:
+            client.dispatch("cdp.command", {"tabId": tab_id, "method": "Page.enable", "params": {}}, timeout=8.0)
+            client.dispatch(
+                "cdp.command",
+                {"tabId": tab_id, "method": "Page.addScriptToEvaluateOnNewDocument", "params": {"source": preload_js}},
+                timeout=10.0,
+            )
+            preloaded = True
+            client.dispatch(
+                "cdp.command",
+                {"tabId": tab_id, "method": "Page.navigate", "params": {"url": target_url}},
+                timeout=10.0,
+            )
+        except Exception:
+            tab_info, _ = client.ensure_tab(
+                target_url,
+                match_prefixes=match_prefixes or ["__always_new_meet__"],
+                activate=True,
+                timeout=25.0,
+            )
+            tab_id = int(tab_info["id"])
+
+        # Wait until Meet finishes loading its pre-join or in-call controls before evaluating full boot_js
+        deadline = time.time() + max(4.0, float(wait_for_ready_sec))
+        while time.time() < deadline:
+            time.sleep(0.6)
+            try:
+                probe = self._eval_tab(
+                    client,
+                    tab_id,
+                    """(() => {
+                      const btns = Array.from(document.querySelectorAll('button, [role="button"]'))
+                        .filter(x => x.offsetParent !== null)
+                        .map(x => ((x.getAttribute('aria-label')||'') + ' ' + (x.innerText||'')).trim());
+                      const hasJoin = btns.some(t => /join now|ask to join|switch here/i.test(t));
+                      const inCall = btns.some(t => /leave call/i.test(t));
+                      return {
+                        url: location.href,
+                        readyState: document.readyState,
+                        preHooked: !!(window.__roshiMeetMedia && window.__roshiMeetMedia.hooked),
+                        hasJoin,
+                        inCall
+                      };
+                    })()""",
+                    timeout=5.0,
+                )
+                if isinstance(probe, dict) and (probe.get("hasJoin") or probe.get("inCall")):
+                    break
+            except Exception:
+                continue
+
+        eval_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0, user_gesture=True)
+        boot_res = eval_res if isinstance(eval_res, dict) else {"installed": True}
+        boot_res["preloaded"] = preloaded
+        return tab_id, boot_res, False
+
     def _eval_session(
         self,
         session_id: str,
@@ -342,6 +458,7 @@ class MeetController:
         camera_on: bool = True,
         dry_run: bool = True,
         confirm_join: bool = False,
+        force_rejoin: bool = False,
     ) -> dict[str, Any]:
         """Preview (`dry_run=True`) or join a Google Meet session as a specific AI identity."""
         pol = self._policy()
@@ -397,32 +514,97 @@ class MeetController:
             prepare_identity_avatar(ident, avatars_dir=self.avatars_dir)
             avatar_uri = get_avatar_data_uri(ident, avatars_dir=self.avatars_dir)
 
-        meeting_rec = self.vault.create_meeting(
-            meeting_code=code,
-            meeting_url=url,
-            identity_id=ident["identity_id"],
-            identity_email=ident["email"],
-            identity_name=ident["display_name"],
-            title=preview["title"],
-            participation_mode=eff_mode,
-            video_tier=tier_info["tier"],
-            status="joining",
-            muted=preview["muted"],
-            camera_on=preview["camera_on"],
-            meta={"video_backend": tier_info["backend"], "browser_id": ident["browser_id"], "profile_directory": ident["profile_directory"]},
-        )
-        sid = meeting_rec["session_id"]
+        # Single-owner tab guard: reuse an already-active session for the same (meeting_code, identity_id)
+        # so two AI threads never create colliding sessions fighting over mute/unmute on the same tab.
+        existing_active = [
+            m
+            for m in self.vault.list_meetings(status="active", limit=30)
+            if str(m.get("meeting_code") or "").lower() == code
+            and str(m.get("identity_id") or "") == str(ident["identity_id"])
+        ]
 
         # Open tab via TWiN's Bridge in the AI's exact Chrome profile
+        sid = ""
         try:
+            import time
+
             client = self._connect_bridge_for_identity(ident, target_url=url)
-            tab_info, _ = client.ensure_tab(
-                url,
-                match_prefixes=[f"https://meet.google.com/{code}"],
-                activate=True,
-                timeout=25.0,
+            open_tabs = self._list_open_tabs(client)
+            open_meet_tabs_by_id = {
+                int(t["id"]): t
+                for t in open_tabs
+                if str(t.get("status") or "").lower() != "unloaded"
+                and str(t.get("url") or "").startswith(f"https://meet.google.com/{code}")
+            }
+
+            if existing_active and not force_rejoin:
+                for prev in existing_active:
+                    prev_tid = int(prev.get("tab_id") or 0)
+                    if prev_tid and prev_tid in open_meet_tabs_by_id:
+                        prev_sid = str(prev["session_id"])
+                        boot_js = build_bootstrap_call_js(
+                            {
+                                "sessionId": prev_sid,
+                                "identityId": ident["identity_id"],
+                                "displayName": ident["display_name"],
+                                "aiBadge": ident.get("ai_disclosure_badge") or "AI",
+                                "accentColor": ident.get("accent_color") or "#38bdf8",
+                                "avatarDataUri": avatar_uri,
+                                "width": 480,
+                                "height": 360,
+                                "fps": 24,
+                                "videoTier": tier_info["tier"],
+                                "aiDisclosure": pol.ai_disclosure_required,
+                                "bargeInAutoMute": pol.barge_in_auto_mute,
+                                "participationMode": eff_mode,
+                            }
+                        )
+                        boot_res = self._eval_tab(client, prev_tid, boot_js, timeout=12.0, user_gesture=True)
+                        rig_res = self._push_neural_rig_to_tab(client, prev_tid, ident, tier_info)
+                        audio_st = self._eval_tab(
+                            client,
+                            prev_tid,
+                            "window.__roshiMeetBridge && window.__roshiMeetBridge.getAudioStatus ? window.__roshiMeetBridge.getAudioStatus() : null",
+                            timeout=6.0,
+                        )
+                        with _LOCK:
+                            self._active_tabs[prev_sid] = {
+                                "client": client,
+                                "tab_id": prev_tid,
+                                "identity_id": ident["identity_id"],
+                                "meeting_code": code,
+                            }
+                        return {
+                            "dry_run": False,
+                            "status": "reused_active",
+                            "message": f"Reused active Google Meet session `{prev_sid}` already open on tab {prev_tid} for {ident['display_name']}.",
+                            "session": prev,
+                            "browser_result": {
+                                "tab_id": prev_tid,
+                                "bootstrap": boot_res,
+                                "neural_rig": rig_res,
+                                "audio_status": audio_st,
+                            },
+                        }
+                    # Mark stale vault rows whose tab no longer exists as ended
+                    self.vault.update_meeting(str(prev["session_id"]), status="ended", ended_at=_now_iso())
+
+            meeting_rec = self.vault.create_meeting(
+                meeting_code=code,
+                meeting_url=url,
+                identity_id=ident["identity_id"],
+                identity_email=ident["email"],
+                identity_name=ident["display_name"],
+                title=preview["title"],
+                participation_mode=eff_mode,
+                video_tier=tier_info["tier"],
+                status="joining",
+                muted=preview["muted"],
+                camera_on=preview["camera_on"],
+                meta={"video_backend": tier_info["backend"], "browser_id": ident["browser_id"], "profile_directory": ident["profile_directory"]},
             )
-            tab_id = int(tab_info["id"])
+            sid = meeting_rec["session_id"]
+
             boot_js = build_bootstrap_call_js(
                 {
                     "sessionId": sid,
@@ -440,15 +622,37 @@ class MeetController:
                     "participationMode": eff_mode,
                 }
             )
-            boot_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0, user_gesture=True)
+            tab_id, boot_res, reused_tab = self._open_prehooked_meet_tab(
+                client,
+                target_url=url,
+                match_prefixes=[f"https://meet.google.com/{code}"],
+                boot_js=boot_js,
+                display_name=ident["display_name"],
+                always_new=bool(force_rejoin),
+            )
             rig_res = self._push_neural_rig_to_tab(client, tab_id, ident, tier_info)
             self._unlock_tab_audio(client, tab_id)
+            if not preview["muted"]:
+                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('unmute')", timeout=5.0, user_gesture=True)
+            if preview["camera_on"]:
+                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('camera_on')", timeout=5.0, user_gesture=True)
             join_res = self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('join')", timeout=10.0, user_gesture=True)
+            if isinstance(join_res, dict) and join_res.get("clicked"):
+                time.sleep(2.0)
+                self._unlock_tab_audio(client, tab_id)
             if preview["muted"]:
-                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0)
+                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0, user_gesture=True)
+            else:
+                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('unmute')", timeout=5.0, user_gesture=True)
             if not preview["camera_on"]:
-                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('camera_off')", timeout=5.0)
-            self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('toggle_captions')", timeout=5.0)
+                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('camera_off')", timeout=5.0, user_gesture=True)
+            self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('enable_captions')", timeout=5.0, user_gesture=True)
+            audio_st = self._eval_tab(
+                client,
+                tab_id,
+                "window.__roshiMeetBridge && window.__roshiMeetBridge.getAudioStatus ? window.__roshiMeetBridge.getAudioStatus() : null",
+                timeout=6.0,
+            )
 
             with _LOCK:
                 self._active_tabs[sid] = {
@@ -462,7 +666,7 @@ class MeetController:
                 session_id=sid,
                 identity_id=ident["identity_id"],
                 action="join_meeting",
-                detail={"tab_id": tab_id, "boot": boot_res, "join": join_res},
+                detail={"tab_id": tab_id, "reused_tab": reused_tab, "boot": boot_res, "join": join_res, "audio_status": audio_st},
             )
             publish_agent_board_event(
                 subject=f"{ident['display_name']} joined Google Meet {code}",
@@ -473,10 +677,17 @@ class MeetController:
                 "dry_run": False,
                 "status": "joined",
                 "session": meeting_rec,
-                "browser_result": {"tab_id": tab_id, "bootstrap": boot_res, "neural_rig": rig_res, "join_click": join_res},
+                "browser_result": {
+                    "tab_id": tab_id,
+                    "bootstrap": boot_res,
+                    "neural_rig": rig_res,
+                    "join_click": join_res,
+                    "audio_status": audio_st,
+                },
             }
         except TwinBridgeInstalledButUnavailableError as exc:
-            self.vault.update_meeting(sid, status="needs_browser_session")
+            if sid:
+                self.vault.update_meeting(sid, status="needs_browser_session")
             notify_speech(
                 f"Google Meet MCP needs {ident['browser_id']} open with account {ident['email'] or ident['display_name']} to join {code}.",
                 priority="high",
@@ -484,18 +695,19 @@ class MeetController:
             return {
                 "dry_run": False,
                 "status": "needs_browser_session",
-                "session": self.vault.get_meeting(sid),
+                "session": self.vault.get_meeting(sid) if sid else None,
                 "required_browser": ident["browser_id"],
                 "required_account": ident["email"] or ident["display_name"],
                 "profile_directory": ident["profile_directory"],
                 "error": str(exc),
             }
         except Exception as exc:
-            self.vault.update_meeting(sid, status="attach_failed")
+            if sid:
+                self.vault.update_meeting(sid, status="attach_failed")
             return {
                 "dry_run": False,
                 "status": "attach_failed",
-                "session": self.vault.get_meeting(sid),
+                "session": self.vault.get_meeting(sid) if sid else None,
                 "required_browser": ident["browser_id"],
                 "required_account": ident["email"] or ident["display_name"],
                 "error": str(exc),
@@ -558,13 +770,32 @@ class MeetController:
             import time
 
             client = self._connect_bridge_for_identity(ident, target_url="https://meet.google.com/new")
-            tab_info, _ = client.ensure_tab(
-                "https://meet.google.com/new",
-                match_prefixes=["__always_new_meet__"],
-                activate=True,
-                timeout=25.0,
+            preload_js = build_bootstrap_call_js(
+                {
+                    "sessionId": "pending-instant",
+                    "identityId": ident["identity_id"],
+                    "displayName": ident["display_name"],
+                    "aiBadge": ident.get("ai_disclosure_badge") or "AI",
+                    "accentColor": ident.get("accent_color") or "#38bdf8",
+                    "avatarDataUri": avatar_uri,
+                    "width": 480,
+                    "height": 360,
+                    "fps": 24,
+                    "videoTier": tier_info["tier"],
+                    "aiDisclosure": pol.ai_disclosure_required,
+                    "bargeInAutoMute": pol.barge_in_auto_mute,
+                    "participationMode": eff_mode,
+                }
             )
-            tab_id = int(tab_info["id"])
+            tab_id, boot_res, _ = self._open_prehooked_meet_tab(
+                client,
+                target_url="https://meet.google.com/new",
+                match_prefixes=None,
+                boot_js=preload_js,
+                display_name=ident["display_name"],
+                always_new=True,
+                wait_for_ready_sec=16.0,
+            )
             live_url = ""
             code = ""
             for _ in range(20):
@@ -598,31 +829,31 @@ class MeetController:
                 meta={"started_by_ai": True, "mode": "instant"},
             )
             sid = meeting_rec["session_id"]
-            boot_js = build_bootstrap_call_js(
-                {
-                    "sessionId": sid,
-                    "identityId": ident["identity_id"],
-                    "displayName": ident["display_name"],
-                    "aiBadge": ident.get("ai_disclosure_badge") or "AI",
-                    "accentColor": ident.get("accent_color") or "#38bdf8",
-                    "avatarDataUri": avatar_uri,
-                    "width": 480,
-                    "height": 360,
-                    "fps": 24,
-                    "videoTier": tier_info["tier"],
-                    "aiDisclosure": pol.ai_disclosure_required,
-                    "bargeInAutoMute": pol.barge_in_auto_mute,
-                    "participationMode": eff_mode,
-                }
+            self._eval_tab(
+                client,
+                tab_id,
+                f"window.__roshiMeetBridge && window.__roshiMeetBridge.updateConfig({json.dumps({'sessionId': sid})})",
+                timeout=6.0,
             )
-            boot_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0, user_gesture=True)
             rig_res = self._push_neural_rig_to_tab(client, tab_id, ident, tier_info)
             self._unlock_tab_audio(client, tab_id)
+            join_res = self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('join')", timeout=10.0, user_gesture=True)
+            if isinstance(join_res, dict) and join_res.get("clicked"):
+                time.sleep(2.0)
+                self._unlock_tab_audio(client, tab_id)
             if preview["muted"]:
-                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0)
+                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('mute')", timeout=5.0, user_gesture=True)
+            else:
+                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('unmute')", timeout=5.0, user_gesture=True)
             if not preview["camera_on"]:
-                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('camera_off')", timeout=5.0)
-            self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('toggle_captions')", timeout=5.0)
+                self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('camera_off')", timeout=5.0, user_gesture=True)
+            self._eval_tab(client, tab_id, "window.__roshiMeetBridge.action('enable_captions')", timeout=5.0, user_gesture=True)
+            audio_st = self._eval_tab(
+                client,
+                tab_id,
+                "window.__roshiMeetBridge && window.__roshiMeetBridge.getAudioStatus ? window.__roshiMeetBridge.getAudioStatus() : null",
+                timeout=6.0,
+            )
 
             with _LOCK:
                 self._active_tabs[sid] = {
@@ -648,6 +879,7 @@ class MeetController:
                 "meeting_code": code,
                 "meeting_url": live_url,
                 "neural_rig": rig_res,
+                "audio_status": audio_st,
                 "session": self.vault.get_meeting(sid),
             }
         except Exception as exc:
@@ -667,6 +899,122 @@ class MeetController:
             self.voice_loops.stop_loop(session_id)
         except Exception:
             pass
+
+    @classmethod
+    def _list_open_tabs(cls, client: TwinBridgeClient, *, timeout: float = 6.0) -> list[dict[str, Any]]:
+        try:
+            res = client.dispatch("tabs.list", {}, timeout=timeout)
+            tabs = (res or {}).get("tabs") if isinstance(res, dict) else res
+            return [t for t in (tabs or []) if isinstance(t, dict)]
+        except Exception:
+            return []
+
+    def _open_prehooked_meet_tab(
+        self,
+        client: TwinBridgeClient,
+        *,
+        target_url: str,
+        match_prefixes: list[str] | None,
+        boot_js: str,
+        display_name: str = "AI",
+        always_new: bool = False,
+        wait_for_ready_sec: float = 16.0,
+    ) -> tuple[int, dict[str, Any], bool]:
+        """Open or attach to a Google Meet tab with `getUserMedia` hooked BEFORE Meet loads.
+
+        For fresh tabs, opens a clean Meet landing staging tab (`https://meet.google.com/`),
+        registers ONLY the tiny (~2.5 KB) top-frame-only `preload_media_hook_js` via CDP
+        `Page.addScriptToEvaluateOnNewDocument`, navigates to `target_url`, waits for the
+        pre-join/in-call UI to finish loading, and then evaluates the full `boot_js` which
+        seamlessly attaches to the live `window.__roshiMeetMedia` canvas + masterAudioBus.
+        """
+        import time
+
+        if not always_new and match_prefixes:
+            for t in self._list_open_tabs(client):
+                t_url = str(t.get("url") or "")
+                t_status = str(t.get("status") or "").lower()
+                if t_status == "unloaded":
+                    continue
+                if any(t_url.startswith(p) for p in match_prefixes):
+                    tab_id = int(t["id"])
+                    try:
+                        client.ensure_tab(
+                            target_url,
+                            match_prefixes=match_prefixes,
+                            activate=True,
+                            timeout=15.0,
+                        )
+                    except Exception:
+                        pass
+                    boot_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0, user_gesture=True)
+                    return tab_id, (boot_res if isinstance(boot_res, dict) else {"installed": True, "reused": True}), True
+
+        # Fresh tab: stage on meet.google.com landing page, install tiny document_start media hook, then navigate
+        tab_info, _ = client.ensure_tab(
+            "https://meet.google.com/",
+            match_prefixes=["__roshi_meet_preload_staging__"],
+            activate=True,
+            timeout=25.0,
+        )
+        tab_id = int(tab_info["id"])
+        preloaded = False
+        preload_js = build_preload_media_hook_js(display_name=display_name)
+        try:
+            client.dispatch("cdp.command", {"tabId": tab_id, "method": "Page.enable", "params": {}}, timeout=8.0)
+            client.dispatch(
+                "cdp.command",
+                {"tabId": tab_id, "method": "Page.addScriptToEvaluateOnNewDocument", "params": {"source": preload_js}},
+                timeout=10.0,
+            )
+            preloaded = True
+            client.dispatch(
+                "cdp.command",
+                {"tabId": tab_id, "method": "Page.navigate", "params": {"url": target_url}},
+                timeout=10.0,
+            )
+        except Exception:
+            tab_info, _ = client.ensure_tab(
+                target_url,
+                match_prefixes=match_prefixes or ["__always_new_meet__"],
+                activate=True,
+                timeout=25.0,
+            )
+            tab_id = int(tab_info["id"])
+
+        # Wait until Meet finishes loading its pre-join or in-call controls before evaluating full boot_js
+        deadline = time.time() + max(4.0, float(wait_for_ready_sec))
+        while time.time() < deadline:
+            time.sleep(0.6)
+            try:
+                probe = self._eval_tab(
+                    client,
+                    tab_id,
+                    """(() => {
+                      const btns = Array.from(document.querySelectorAll('button, [role="button"]'))
+                        .filter(x => x.offsetParent !== null)
+                        .map(x => ((x.getAttribute('aria-label')||'') + ' ' + (x.innerText||'')).trim());
+                      const hasJoin = btns.some(t => /join now|ask to join|switch here/i.test(t));
+                      const inCall = btns.some(t => /leave call/i.test(t));
+                      return {
+                        url: location.href,
+                        readyState: document.readyState,
+                        preHooked: !!(window.__roshiMeetMedia && window.__roshiMeetMedia.hooked),
+                        hasJoin,
+                        inCall
+                      };
+                    })()""",
+                    timeout=5.0,
+                )
+                if isinstance(probe, dict) and (probe.get("hasJoin") or probe.get("inCall")):
+                    break
+            except Exception:
+                continue
+
+        eval_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0, user_gesture=True)
+        boot_res = eval_res if isinstance(eval_res, dict) else {"installed": True}
+        boot_res["preloaded"] = preloaded
+        return tab_id, boot_res, False
         leave_res: Any = {}
         with _LOCK:
             handle = self._active_tabs.pop(session_id, None)
@@ -706,7 +1054,7 @@ class MeetController:
             raise KeyError(f"Unknown session_id: {session_id}")
         pol = self._policy()
         act = str(action or "").strip().lower()
-        valid = {"raise_hand", "lower_hand", "mute", "unmute", "camera_on", "camera_off", "react", "stop_speaking", "toggle_captions", "admit_guests", "mute_tab_speakers", "unmute_tab_speakers"}
+        valid = {"raise_hand", "lower_hand", "mute", "unmute", "camera_on", "camera_off", "react", "stop_speaking", "toggle_captions", "enable_captions", "admit_guests", "mute_tab_speakers", "unmute_tab_speakers"}
         if act not in valid:
             raise ValueError(f"Unknown action '{act}'. Valid: {', '.join(sorted(valid))}")
         if act in ("raise_hand", "lower_hand", "react") and not pol.allow_reactions_and_hand_raise:
@@ -874,6 +1222,30 @@ class MeetController:
         mime = "audio/wav" if audio_file.suffix.lower() == ".wav" else "audio/mpeg"
 
         self.meeting_action(sid, "unmute")
+        # Self-heal virtual mic if Meet ended the previous audio track while muted
+        audio_st = self._eval_session(
+            sid,
+            "window.__roshiMeetBridge && window.__roshiMeetBridge.getAudioStatus ? window.__roshiMeetBridge.getAudioStatus() : null",
+            timeout=6.0,
+        )
+        if isinstance(audio_st, dict) and (audio_st.get("domMuted") or int(audio_st.get("liveTrackCount") or 0) == 0):
+            import time
+
+            with _LOCK:
+                handle = self._active_tabs.get(sid)
+            if handle:
+                self._unlock_tab_audio(handle["client"], int(handle["tab_id"]))
+            if not audio_st.get("domMuted"):
+                self.meeting_action(sid, "mute")
+                time.sleep(0.45)
+            self.meeting_action(sid, "unmute")
+            time.sleep(0.65)
+            audio_st = self._eval_session(
+                sid,
+                "window.__roshiMeetBridge && window.__roshiMeetBridge.getAudioStatus ? window.__roshiMeetBridge.getAudioStatus() : null",
+                timeout=6.0,
+            )
+
         play_res = self._eval_session(
             sid,
             f"window.__roshiMeetBridge ? window.__roshiMeetBridge.playAudioBase64({json.dumps(b64)}, {json.dumps(mime)}, {json.dumps(timeline)}) : {{error:'bridge_not_loaded'}}",
@@ -897,13 +1269,14 @@ class MeetController:
             session_id=sid,
             identity_id=ident["identity_id"],
             action="speak_utterance",
-            detail={"utterance_id": utterance_id, "duration_sec": timeline.get("duration_sec"), "audio_sha256": sha},
+            detail={"utterance_id": utterance_id, "duration_sec": timeline.get("duration_sec"), "audio_sha256": sha, "audio_status": audio_st},
         )
         return {
             "status": "spoken",
             "utterance": updated,
             "viseme_frame_count": timeline.get("frame_count", 0),
             "duration_sec": timeline.get("duration_sec", 0.0),
+            "audio_status": audio_st,
             "browser_result": play_res,
         }
 

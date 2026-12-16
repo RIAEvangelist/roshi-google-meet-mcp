@@ -395,3 +395,52 @@ def test_calendar_watcher_start_meeting_and_invite_rsvp(tmp_path: Path):
     run_res = watcher.run_once()
     assert run_res["upcoming_count"] == 1
     assert any(a["action"] == "notified_upcoming" for a in run_res["actions_taken"])
+
+
+def test_resilient_virtual_mic_and_single_owner_session_reuse(tmp_path: Path, monkeypatch):
+    cfg = tmp_path / "state"
+    upsert_identity(
+        identity_id="ai-alpha",
+        display_name="Alpha (AI)",
+        email="alpha@example.com",
+        voice_profile="alpha-voice",
+        config_dir=cfg,
+    )
+    js = build_bootstrap_call_js({"sessionId": "meet-test", "displayName": "Alpha (AI)"})
+    assert "createLiveAudioTrack" in js
+    assert "masterAudioBus" in js
+    assert "getAudioStatus" in js
+    assert "enable_captions" in js
+    assert "Microphone problem" in js
+    assert "DOMContentLoaded" in js
+
+    ctrl = MeetController(config_dir=cfg, vault_dir=tmp_path / "vault", avatars_dir=tmp_path / "avatars", audio_dir=tmp_path / "audio")
+    existing = ctrl.vault.create_meeting(
+        meeting_code="abc-defg-hij",
+        meeting_url="https://meet.google.com/abc-defg-hij",
+        identity_id="ai-alpha",
+        identity_email="alpha@example.com",
+        identity_name="Alpha (AI)",
+        status="active",
+        tab_id=4242,
+    )
+
+    class _FakeClient:
+        def dispatch(self, action, params, timeout=10.0):
+            if action == "tabs.list":
+                return {"tabs": [{"id": 4242, "url": "https://meet.google.com/abc-defg-hij", "status": "complete"}]}
+            return {"value": {"installed": True, "reused": True}}
+
+    monkeypatch.setattr(ctrl, "_connect_bridge_for_identity", lambda ident, target_url="": _FakeClient())
+    monkeypatch.setattr(ctrl, "_eval_tab", lambda client, tab_id, expr, timeout=12.0, user_gesture=False: {"installed": True, "liveTrackCount": 1})
+    monkeypatch.setattr(ctrl, "_push_neural_rig_to_tab", lambda client, tab_id, ident, tier_info: {"pushed": False})
+
+    res = ctrl.join_meeting(
+        meeting_url_or_code="abc-defg-hij",
+        identity_id="ai-alpha",
+        dry_run=False,
+        confirm_join=True,
+    )
+    assert res["status"] == "reused_active"
+    assert res["session"]["session_id"] == existing["session_id"]
+    assert res["browser_result"]["tab_id"] == 4242

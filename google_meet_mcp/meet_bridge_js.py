@@ -25,7 +25,7 @@ from typing import Any
 
 MEET_BRIDGE_BOOTSTRAP_JS = r"""
 (function(cfg) {
-  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.4.2') {
+  if (window.__roshiMeetBridge && window.__roshiMeetBridge.version === '0.4.3') {
     window.__roshiMeetBridge.updateConfig(cfg);
     return { installed: true, reused: true, sessionId: window.__roshiMeetBridge.cfg.sessionId };
   }
@@ -60,6 +60,8 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
     bargeInCount: 0,
     audioCtx: null,
     audioDest: null,
+    audioDests: [],
+    masterAudioBus: null,
     analyser: null,
     freqData: null,
     currentSource: null,
@@ -115,9 +117,11 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
 
   function ensureCanvas() {
     if (state.canvas) return state.canvas;
-    const c = document.createElement('canvas');
+    const pre = window.__roshiMeetMedia;
+    const c = (pre && pre.canvas) ? pre.canvas : document.createElement('canvas');
     c.width = state.cfg.width || 480;
     c.height = state.cfg.height || 360;
+    if (pre) pre.canvas = c;
     state.canvas = c;
     state.ctx = c.getContext('2d');
     loadAvatarImage(state.cfg.avatarDataUri);
@@ -136,24 +140,109 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
 
   function ensureAudioGraph() {
     if (state.audioCtx) return state.audioCtx;
+    const pre = window.__roshiMeetMedia;
+    if (pre && pre.ensureAudioGraph) {
+      const ctx = pre.ensureAudioGraph();
+      state.audioCtx = ctx;
+      state.masterAudioBus = pre.masterAudioBus;
+      state.audioDest = pre.audioDest;
+      state.audioDests = pre.audioDests;
+      state.analyser = pre.analyser;
+      state.freqData = new Uint8Array(pre.analyser.frequencyBinCount);
+      return ctx;
+    }
     const AC = window.AudioContext || window.webkitAudioContext;
     const ctx = new AC();
-    const dest = ctx.createMediaStreamDestination();
+    const masterBus = ctx.createGain();
+    masterBus.gain.value = 1.0;
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.6;
+    analyser.connect(masterBus);
     // Keep silent carrier active so Chrome WebRTC mic stream stays live
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     gain.gain.value = 0.00001;
     osc.connect(gain);
-    gain.connect(dest);
+    gain.connect(masterBus);
     osc.start();
+    const dest = ctx.createMediaStreamDestination();
+    masterBus.connect(dest);
     state.audioCtx = ctx;
+    state.masterAudioBus = masterBus;
     state.audioDest = dest;
+    state.audioDests = [dest];
     state.analyser = analyser;
     state.freqData = new Uint8Array(analyser.frequencyBinCount);
     return ctx;
+  }
+
+  function createLiveAudioTrack() {
+    const pre = window.__roshiMeetMedia;
+    if (pre && pre.createLiveAudioTrack) {
+      const t = pre.createLiveAudioTrack();
+      ensureAudioGraph();
+      state.audioDest = pre.audioDest;
+      state.audioDests = pre.audioDests;
+      return t;
+    }
+    const ctx = ensureAudioGraph();
+    if (ctx.state === 'suspended') { ctx.resume().catch(() => {}); }
+    // Prune any MediaStreamAudioDestinationNodes whose tracks Meet stopped on mute/device switch
+    state.audioDests = (state.audioDests || []).filter(d => {
+      const ts = d.stream ? d.stream.getAudioTracks() : [];
+      if (!ts.length || ts.every(t => t.readyState === 'ended')) {
+        try { state.masterAudioBus.disconnect(d); } catch (e) {}
+        return false;
+      }
+      return true;
+    });
+    const dest = ctx.createMediaStreamDestination();
+    state.masterAudioBus.connect(dest);
+    state.audioDests.push(dest);
+    state.audioDest = dest;
+    return dest.stream.getAudioTracks()[0];
+  }
+
+  function getDomMediaButton(kind) {
+    const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => b.offsetParent !== null);
+    if (kind === 'mic') {
+      return btns.find(b => {
+        const a = (b.getAttribute('aria-label') || '').toLowerCase();
+        return (a.includes('turn off microphone') || a.includes('turn on microphone') || a.includes('microphone problem')) && !a.includes('remotely');
+      }) || null;
+    }
+    if (kind === 'cam') {
+      return btns.find(b => {
+        const a = (b.getAttribute('aria-label') || '').toLowerCase();
+        return a.includes('turn off camera') || a.includes('turn on camera') || a.includes('camera problem');
+      }) || null;
+    }
+    return null;
+  }
+
+  function readDomMediaState() {
+    const micBtn = getDomMediaButton('mic');
+    const camBtn = getDomMediaButton('cam');
+    let micMuted = state.muted;
+    let micAria = '';
+    if (micBtn) {
+      micAria = micBtn.getAttribute('aria-label') || '';
+      const dm = micBtn.getAttribute('data-is-muted');
+      if (dm === 'true' || /turn on microphone|microphone problem/i.test(micAria)) micMuted = true;
+      else if (dm === 'false' || /turn off microphone/i.test(micAria)) micMuted = false;
+    }
+    let camOn = state.cameraOn;
+    let camAria = '';
+    if (camBtn) {
+      camAria = camBtn.getAttribute('aria-label') || '';
+      const dm = camBtn.getAttribute('data-is-muted');
+      if (dm === 'true' || /turn on camera|camera problem/i.test(camAria)) camOn = false;
+      else if (dm === 'false' || /turn off camera/i.test(camAria)) camOn = true;
+    }
+    state.muted = micMuted;
+    state.cameraOn = camOn;
+    return { muted: micMuted, micAria, cameraOn: camOn, camAria };
   }
 
   function currentMouthLevel(nowMs) {
@@ -609,6 +698,10 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
 
   function installGetUserMediaHook() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return false;
+    if (window.__roshiMeetMedia && window.__roshiMeetMedia.hooked) {
+      window.__roshiMeetMedia.displayName = state.cfg.displayName || 'AI';
+      return true;
+    }
     if (state.origGetUserMedia) return true;
     state.origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
 
@@ -626,8 +719,8 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
         vStream.getVideoTracks().forEach(t => tracks.push(t));
       }
       if (wantAudio) {
-        ensureAudioGraph();
-        state.audioDest.stream.getAudioTracks().forEach(t => tracks.push(t));
+        const track = createLiveAudioTrack();
+        if (track) tracks.push(track);
       }
       return new MediaStream(tracks);
     };
@@ -688,6 +781,10 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
   }
 
   function installOverlay() {
+    if (!document.documentElement) {
+      document.addEventListener('DOMContentLoaded', () => installOverlay(), { once: true });
+      return;
+    }
     if (document.getElementById('roshi-agent-control-host')) {
       updateOverlayStatus();
       return;
@@ -791,7 +888,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
   }
 
   const bridge = {
-    version: '0.4.2',
+    version: '0.4.3',
     cfg: state.cfg,
     updateConfig(nextCfg) {
       Object.assign(state.cfg, nextCfg || {});
@@ -831,6 +928,33 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       });
       return { queued: entries.length, loadedNow: Object.keys(state.rigImages).length, rigReady: state.rigReady };
     },
+    getAudioStatus() {
+      const pre = window.__roshiMeetMedia;
+      const destList = (pre && pre.audioDests) ? pre.audioDests : (state.audioDests || []);
+      const ctx = (pre && pre.audioCtx) ? pre.audioCtx : state.audioCtx;
+      const tracks = [];
+      let liveTrackCount = 0;
+      destList.forEach(d => {
+        const ts = d.stream ? d.stream.getAudioTracks() : [];
+        ts.forEach(t => {
+          const isLive = t.readyState === 'live' && t.enabled && !t.muted;
+          if (isLive) liveTrackCount += 1;
+          tracks.push({ enabled: t.enabled, muted: t.muted, readyState: t.readyState });
+        });
+      });
+      const dom = readDomMediaState();
+      return {
+        ctxState: ctx ? ctx.state : 'none',
+        destCount: destList.length,
+        liveTrackCount,
+        tracks,
+        preloaded: !!(pre && pre.hooked),
+        domMuted: dom.muted,
+        micAria: dom.micAria,
+        domCameraOn: dom.cameraOn,
+        camAria: dom.camAria,
+      };
+    },
     getRigStatus() {
       return {
         tier: state.tier,
@@ -842,7 +966,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
     },
     async playAudioBase64(b64, mimeType, visemeTimeline) {
       const ctx = ensureAudioGraph();
-      if (ctx.state === 'suspended') { ctx.resume().catch(() => {}); }
+      if (ctx.state === 'suspended') { await ctx.resume().catch(() => {}); }
       bridge.stopSpeaking();
       const bin = atob(b64);
       const bytes = new Uint8Array(bin.length);
@@ -851,7 +975,6 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
       const src = ctx.createBufferSource();
       src.buffer = audioBuf;
       src.connect(state.analyser);
-      state.analyser.connect(state.audioDest);
       state.currentSource = src;
       state.visemeTimeline = visemeTimeline || null;
       state.speechStartMs = Date.now();
@@ -925,24 +1048,54 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
         return Object.assign(res, { handRaised: state.handRaised });
       }
       if (name === 'mute') {
+        const before = readDomMediaState();
+        if (before.muted) return { clicked: false, alreadyMuted: true, muted: true, micAria: before.micAria };
         const res = clickButtonByLabel(['Turn off microphone']);
         if (res.clicked) state.muted = true;
         return Object.assign(res, { muted: state.muted });
       }
       if (name === 'unmute') {
-        const res = clickButtonByLabel(['Turn on microphone']);
+        const before = readDomMediaState();
+        if (!before.muted && before.micAria && !/problem/i.test(before.micAria)) {
+          return { clicked: false, alreadyUnmuted: true, muted: false, micAria: before.micAria };
+        }
+        const res = clickButtonByLabel(['Turn on microphone', 'Microphone problem']);
         if (res.clicked) state.muted = false;
         return Object.assign(res, { muted: state.muted });
       }
       if (name === 'camera_on') {
-        const res = clickButtonByLabel(['Turn on camera']);
+        const before = readDomMediaState();
+        if (before.cameraOn && before.camAria && !/problem/i.test(before.camAria)) {
+          return { clicked: false, alreadyOn: true, cameraOn: true, camAria: before.camAria };
+        }
+        const res = clickButtonByLabel(['Turn on camera', 'Camera problem']);
         if (res.clicked) state.cameraOn = true;
         return Object.assign(res, { cameraOn: state.cameraOn });
       }
       if (name === 'camera_off') {
+        const before = readDomMediaState();
+        if (!before.cameraOn) return { clicked: false, alreadyOff: true, cameraOn: false, camAria: before.camAria };
         const res = clickButtonByLabel(['Turn off camera']);
         if (res.clicked) state.cameraOn = false;
         return Object.assign(res, { cameraOn: state.cameraOn });
+      }
+      if (name === 'enable_captions') {
+        const alreadyOn = Array.from(document.querySelectorAll('button')).some(
+          b => b.offsetParent !== null && /turn off (?:live )?captions/i.test(b.getAttribute('aria-label') || '')
+        );
+        if (alreadyOn) return { clicked: false, alreadyOn: true };
+        const direct = clickButtonByLabel(['^Turn on captions$', '^Turn on live captions$', 'Turn on captions']);
+        if (direct.clicked) return direct;
+        const menu = clickButtonByLabel(['Captions and translation']);
+        if (menu.clicked) {
+          setTimeout(() => {
+            const onBtn = Array.from(document.querySelectorAll('button, [role="menuitem"], [role="menuitemcheckbox"]')).find(
+              b => b.offsetParent !== null && /turn on (?:live )?captions/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''))
+            );
+            if (onBtn) onBtn.click();
+          }, 450);
+        }
+        return menu;
       }
       if (name === 'toggle_captions') {
         const direct = clickButtonByLabel(['^Turn on captions$', '^Turn off captions$']);
@@ -1044,13 +1197,14 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
         .map(el => (el.innerText || '').split('\n')[0].trim())
         .filter(Boolean)
         .slice(0, 80);
+      const domMedia = readDomMediaState();
       return {
         url: location.href,
         title: document.title,
         speaking: state.speaking,
         handRaised: state.handRaised,
-        muted: state.muted,
-        cameraOn: state.cameraOn,
+        muted: domMedia.muted,
+        cameraOn: domMedia.cameraOn,
         tier: state.tier,
         bargeInCount: state.bargeInCount,
         activeExternalSpeakers: activeSpeakers,
@@ -1078,6 +1232,131 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
   return { installed: true, reused: false, sessionId: state.cfg.sessionId };
 })
 """
+
+
+MEET_PRELOAD_MEDIA_HOOK_JS = r"""
+(function(cfg) {
+  try {
+    if (window.top !== window) return;
+    if (window.__roshiMeetMedia && window.__roshiMeetMedia.hooked) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+
+    const pre = {
+      hooked: true,
+      displayName: (cfg && cfg.displayName) || 'AI',
+      width: (cfg && cfg.width) || 480,
+      height: (cfg && cfg.height) || 360,
+      fps: (cfg && cfg.fps) || 24,
+      canvas: null,
+      audioCtx: null,
+      masterAudioBus: null,
+      analyser: null,
+      audioDest: null,
+      audioDests: [],
+      ensureCanvas() {
+        if (!pre.canvas) {
+          const c = document.createElement('canvas');
+          c.width = pre.width;
+          c.height = pre.height;
+          const ctx = c.getContext('2d');
+          if (ctx) {
+            ctx.fillStyle = '#08101c';
+            ctx.fillRect(0, 0, c.width, c.height);
+          }
+          pre.canvas = c;
+        }
+        return pre.canvas;
+      },
+      ensureAudioGraph() {
+        if (pre.audioCtx) return pre.audioCtx;
+        const AC = window.AudioContext || window.webkitAudioContext;
+        const ctx = new AC();
+        const masterBus = ctx.createGain();
+        masterBus.gain.value = 1.0;
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.6;
+        analyser.connect(masterBus);
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        gain.gain.value = 0.00001;
+        osc.connect(gain);
+        gain.connect(masterBus);
+        osc.start();
+        pre.audioCtx = ctx;
+        pre.masterAudioBus = masterBus;
+        pre.analyser = analyser;
+        pre.audioDests = [];
+        return ctx;
+      },
+      createLiveAudioTrack() {
+        const ctx = pre.ensureAudioGraph();
+        if (ctx.state === 'suspended') { ctx.resume().catch(() => {}); }
+        pre.audioDests = pre.audioDests.filter(d => {
+          const ts = d.stream ? d.stream.getAudioTracks() : [];
+          if (!ts.length || ts.every(t => t.readyState === 'ended')) {
+            try { pre.masterAudioBus.disconnect(d); } catch (e) {}
+            return false;
+          }
+          return true;
+        });
+        const dest = ctx.createMediaStreamDestination();
+        pre.masterAudioBus.connect(dest);
+        pre.audioDests.push(dest);
+        pre.audioDest = dest;
+        return dest.stream.getAudioTracks()[0];
+      },
+    };
+
+    const origGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async function(constraints) {
+      const wantVideo = !!(constraints && constraints.video);
+      const wantAudio = !!(constraints && constraints.audio);
+      if (!wantVideo && !wantAudio) return origGUM(constraints);
+      const tracks = [];
+      if (wantVideo) {
+        const vStream = pre.ensureCanvas().captureStream(pre.fps || 24);
+        vStream.getVideoTracks().forEach(t => tracks.push(t));
+      }
+      if (wantAudio) {
+        const track = pre.createLiveAudioTrack();
+        if (track) tracks.push(track);
+      }
+      return new MediaStream(tracks);
+    };
+
+    const origEnum = navigator.mediaDevices.enumerateDevices
+      ? navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices)
+      : null;
+    navigator.mediaDevices.enumerateDevices = async function() {
+      const real = origEnum ? await origEnum().catch(() => []) : [];
+      const virtual = [
+        { deviceId: 'roshi-meet-virtual-mic', groupId: 'roshi-meet-virtual', kind: 'audioinput', label: 'Roshi Meet Virtual Mic (' + pre.displayName + ')', toJSON() { return this; } },
+        { deviceId: 'roshi-meet-virtual-cam', groupId: 'roshi-meet-virtual', kind: 'videoinput', label: 'Roshi Meet Avatar Camera (' + pre.displayName + ')', toJSON() { return this; } },
+        { deviceId: 'default', groupId: 'roshi-meet-virtual', kind: 'audiooutput', label: 'Default Audio Output', toJSON() { return this; } },
+      ];
+      return virtual.concat(real.filter(d => d && d.deviceId !== 'roshi-meet-virtual-mic' && d.deviceId !== 'roshi-meet-virtual-cam'));
+    };
+
+    if (navigator.permissions && navigator.permissions.query) {
+      const origQuery = navigator.permissions.query.bind(navigator.permissions);
+      navigator.permissions.query = async function(desc) {
+        if (desc && (desc.name === 'camera' || desc.name === 'microphone')) {
+          return { name: desc.name, state: 'granted', onchange: null, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false; } };
+        }
+        return origQuery(desc);
+      };
+    }
+
+    window.__roshiMeetMedia = pre;
+  } catch (e) {}
+})
+"""
+
+
+def build_preload_media_hook_js(display_name: str = "AI", *, width: int = 480, height: int = 360, fps: int = 24) -> str:
+    """Return a tiny top-frame-only document_start media hook (~2.5 KB) safe for Page.addScriptToEvaluateOnNewDocument."""
+    return f"({MEET_PRELOAD_MEDIA_HOOK_JS})({json.dumps({'displayName': display_name, 'width': width, 'height': height, 'fps': fps})});"
 
 
 def build_bootstrap_call_js(config: dict[str, Any]) -> str:

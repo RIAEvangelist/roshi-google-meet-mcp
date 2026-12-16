@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "roshi-google-meet-mcp"
-version = "0.4.2"
+version = "0.4.3"
 description = "Roshi's Google Meet MCP — 100% local multi-AI Google Meet presence with per-AI email/profile/avatar identity, WebRTC mic & camera injection, live captions, raise hand, reactions, chat, and Phase 1 + Phase 2 real-time local lip-sync studio."
 readme = "README.md"
 license = "MIT"
