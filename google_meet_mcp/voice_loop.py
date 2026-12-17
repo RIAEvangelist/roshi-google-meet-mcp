@@ -1,9 +1,16 @@
-"""Real-Time In-Daemon Live Conversational Voice Loop (Intel `GPU.0` / `NPU` + Fast Kokoro TTS).
+"""Real-Time In-Daemon Live Conversational Voice Loop (Memory-Backed Local LLM + Fast Kokoro TTS).
 
-Eliminates per-turn agent/cold-start overhead during live Google Meet calls by running a warm
-OpenVINO GenAI conversational LLM directly on **Intel Graphics (`GPU.0`, ~410 ms/reply)** or
-**Intel AI Boost (`NPU`, 0% discrete RTX load)** paired with **Kokoro-82M ONNX TTS (~660 ms)**
-and our 24 FPS LivePortrait 3D neural rig (with attentive ear-perk triggers!).
+Supports two 100% local ($0 paid API) local-LLM backends when GPU/iGPU headroom permits:
+  1. `model_manager` (Recommended for strong local conversation): connects to an already-running local
+     `llama.cpp` / OpenAI-compatible model managed by `roshi-model-manager-mcp` (`https://roshi.models.local/`)
+     with `SharedMemoryBridge` (read-only Emissary + Unified Chat History + Meet Vault recall) injected on
+     every turn AND real-time `[ASK_AGENT: ...]` / `[SUMMON_AGENT: ...]` Agent Board escalation.
+  2. `openvino_igpu`: warm OpenVINO GenAI model on Intel Graphics (`GPU.0`) or `NPU` (0% RTX load).
+
+Honest-Identity Guardrail:
+  - By default (`MeetPolicy.require_memory_for_local_llm=True`), local stand-in loops require real shared
+    local memory access; otherwise calls remain on **Direct Real-Agent Pipe** (`listen_in_meeting` +
+    `speak_in_meeting`) so a memoryless small model never impersonates the real agent.
 """
 
 from __future__ import annotations
@@ -12,6 +19,7 @@ import base64
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -22,6 +30,13 @@ from typing import Any
 
 from .config import ensure_private_dir, get_default_audio_dir, get_lipsync_cache_dir
 from .lipsync_engine import extract_viseme_timeline
+from .memory_bridge import (
+    SharedMemoryBridge,
+    chat_local_openai_endpoint,
+    discover_local_model_manager_llm,
+    is_loopback_url,
+)
+from .policy import load_policy
 from .roshi_ecosystem import synthesize_via_speech_daemon
 from .voice_loop_worker import DEFAULT_OV_MODEL_ID, DEFAULT_OV_MODEL_SUBDIR
 
@@ -64,25 +79,37 @@ class LiveVoiceLoopSession:
         controller: Any,
         session_id: str,
         identity: dict[str, Any],
+        backend: str = "model_manager",
         device: str = "GPU.0",
+        local_endpoint: str = "",
+        local_model_id: str = "",
         tts_mode: str = "fast_kokoro",
         kokoro_voice: str = "af_heart",
         system_prompt: str = "",
         pause_sec: float = 1.05,
         poll_sec: float = 0.30,
+        allow_memory_bridge: bool = True,
         cache_dir: Path | None = None,
     ) -> None:
         self.controller = controller
         self.session_id = session_id
         self.identity = dict(identity)
+        self.backend = str(backend or "model_manager").strip().lower()
         self.requested_device = str(device or "GPU.0").strip().upper()
         self.active_device = self.requested_device
+        self.local_endpoint = str(local_endpoint or "").strip()
+        self.local_model_id = str(local_model_id or "").strip()
         self.tts_mode = str(tts_mode or "fast_kokoro").strip().lower()
         self.kokoro_voice = str(kokoro_voice or "af_heart").strip()
         self.system_prompt = system_prompt
         self.pause_sec = max(0.5, float(pause_sec))
         self.poll_sec = max(0.2, float(poll_sec))
+        self.allow_memory_bridge = bool(allow_memory_bridge)
         self.cache_dir = Path(cache_dir or get_lipsync_cache_dir())
+        self.memory_bridge: SharedMemoryBridge = getattr(controller, "memory_bridge", None) or SharedMemoryBridge(
+            vault=getattr(controller, "vault", None)
+        )
+        self._history: list[dict[str, str]] = []
 
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -99,8 +126,46 @@ class LiveVoiceLoopSession:
         self.last_tts_ms: int = 0
         self.last_total_ms: int = 0
         self.load_sec: float = 0.0
+        self.memory_hits_used: int = 0
+        self.escalations_count: int = 0
 
     def start(self) -> dict[str, Any]:
+        policy = load_policy(getattr(self.controller, "config_dir", None))
+        mem_status = self.memory_bridge.status() if self.allow_memory_bridge else {"has_memory": False, "available_sources": []}
+        if policy.require_memory_for_local_llm and (not policy.allow_shared_memory_bridge or not mem_status.get("has_memory")):
+            self.status = "blocked_no_memory"
+            self.error = (
+                "Local stand-in LLM requires Shared Memory Bridge access (`require_memory_for_local_llm=True`). "
+                "Use Direct Real-Agent Pipe (`listen_in_meeting` + `speak_in_meeting`) so the real agent answers directly."
+            )
+            return self.to_dict()
+
+        if self.backend == "model_manager":
+            ep = self.local_endpoint
+            mid = self.local_model_id
+            if not ep:
+                disc = discover_local_model_manager_llm()
+                if not disc.get("available"):
+                    self.status = "error"
+                    self.error = (
+                        f"{disc.get('error') or 'No running local LLM in Roshi Model Manager.'} "
+                        "Use Direct Real-Agent Pipe (`listen_in_meeting` + `speak_in_meeting`) or start a local model first."
+                    )
+                    return self.to_dict()
+                ep = str(disc["endpoint"])
+                mid = str(disc["model_id"])
+            if not is_loopback_url(ep):
+                self.status = "error"
+                self.error = "Refused non-local LLM endpoint (100% local / $0 paid API invariant)."
+                return self.to_dict()
+            self.local_endpoint = ep
+            self.local_model_id = mid or "local-llm"
+            self.active_device = f"ModelManager ({self.local_model_id})"
+            self.status = "listening"
+            self._thread = threading.Thread(target=self._run_loop, name=f"meet-voice-{self.session_id}", daemon=True)
+            self._thread.start()
+            return self.to_dict()
+
         venv_py = _lipsync_venv_python(self.cache_dir)
         if not venv_py.is_file():
             self.status = "error"
@@ -190,11 +255,98 @@ class LiveVoiceLoopSession:
         return self.to_dict()
 
     def _ask_llm(self, speaker: str, text: str) -> dict[str, Any]:
+        policy = load_policy(getattr(self.controller, "config_dir", None))
+        mem_block = ""
+        if self.allow_memory_bridge and policy.allow_shared_memory_bridge:
+            mem_block = self.memory_bridge.build_memory_context(text, speakers=[speaker], max_chars=1500, limit=5)
+            if mem_block:
+                self.memory_hits_used += 1
+
+        if self.backend == "model_manager":
+            agent_id = str(self.identity.get("identity_id") or "ai")
+            agent_name = str(self.identity.get("display_name") or agent_id)
+            sys_prompt = self.system_prompt.strip() or (
+                f"You are the local voice companion supporting {agent_name} on a live Google Meet call. "
+                "Keep replies warm, natural, honest, and concise (1-3 spoken sentences, no markdown). "
+                "Use the provided LOCAL SHARED MEMORY whenever relevant. "
+                f"If you genuinely lack a specific memory or decision that only the real {agent_name} knows, "
+                "output `[ASK_AGENT: your concise question]` so we can query them in real time. "
+                f"If the user explicitly asks to speak directly with the real {agent_name}, output `[SUMMON_AGENT: reason]`."
+            )
+            messages: list[dict[str, str]] = [{"role": "system", "content": sys_prompt}]
+            if mem_block:
+                messages.append({"role": "system", "content": mem_block})
+            messages.extend(self._history[-8:])
+            messages.append({"role": "user", "content": f"{speaker}: {text}"})
+            res = chat_local_openai_endpoint(
+                endpoint=self.local_endpoint,
+                model_id=self.local_model_id,
+                messages=messages,
+                max_tokens=160,
+                temperature=0.65,
+            )
+            if res.get("ok") and res.get("reply"):
+                reply = str(res["reply"]).strip()
+                # Check for real-time [ASK_AGENT: ...] escalation
+                m_ask = re.search(r"\[ASK_AGENT:\s*(.+?)\]", reply, flags=re.IGNORECASE)
+                if m_ask:
+                    self.escalations_count += 1
+                    q = m_ask.group(1).strip()
+                    ask_res = self.memory_bridge.ask_agent_realtime(
+                        agent_id,
+                        q,
+                        session_id=self.session_id,
+                        timeout_sec=10.0,
+                    )
+                    if ask_res.get("answered") and ask_res.get("answer"):
+                        messages.append({"role": "assistant", "content": reply})
+                        messages.append(
+                            {
+                                "role": "system",
+                                "content": f"[REAL-TIME ANSWER FROM {agent_name}]: {ask_res['answer']}. Now answer {speaker} naturally in 1-2 sentences.",
+                            }
+                        )
+                        res2 = chat_local_openai_endpoint(
+                            endpoint=self.local_endpoint,
+                            model_id=self.local_model_id,
+                            messages=messages,
+                            max_tokens=140,
+                            temperature=0.6,
+                        )
+                        if res2.get("ok") and res2.get("reply"):
+                            reply = str(res2["reply"]).strip()
+                    else:
+                        reply = f"Let me check with {agent_name} directly on that — I just pinged them on Agent Board."
+
+                # Check for real-time [SUMMON_AGENT: ...] handoff
+                m_sum = re.search(r"\[SUMMON_AGENT:\s*(.+?)\]", reply, flags=re.IGNORECASE)
+                if m_sum:
+                    self.escalations_count += 1
+                    reason = m_sum.group(1).strip()
+                    meeting = self.controller.vault.get_meeting(self.session_id) or {}
+                    self.memory_bridge.summon_agent_to_meeting(
+                        agent_id,
+                        session_id=self.session_id,
+                        meeting_url=str(meeting.get("meeting_url") or ""),
+                        reason=reason,
+                    )
+                    reply = f"Bringing {agent_name} directly onto the call right now."
+                    res["summoned_real_agent"] = True
+
+                self._history.append({"role": "user", "content": f"{speaker}: {text}"})
+                self._history.append({"role": "assistant", "content": reply})
+                if len(self._history) > 16:
+                    self._history = self._history[-16:]
+                res["reply"] = reply
+            return res
+
+        # OpenVINO iGPU/NPU worker path (inject top memory snippet inline so it isn't blind)
+        enriched_text = f"{mem_block}\n\n{text}" if mem_block else text
         with self._proc_lock:
             proc = self._proc
             if not proc or not proc.stdin or not proc.stdout or proc.poll() is not None:
                 return {"ok": False, "error": "Voice LLM worker is not running."}
-            proc.stdin.write(json.dumps({"cmd": "chat", "speaker": speaker, "text": text}) + "\n")
+            proc.stdin.write(json.dumps({"cmd": "chat", "speaker": speaker, "text": enriched_text}) + "\n")
             proc.stdin.flush()
             line = proc.stdout.readline().strip()
         if not line:
@@ -316,6 +468,12 @@ class LiveVoiceLoopSession:
 
         audio_file = Path(str(synth["output_path"]))
         timeline = extract_viseme_timeline(audio_file, fps=20)
+        t3 = getattr(self.controller, "tier3_streams", None)
+        if t3 is not None:
+            try:
+                t3.notify_speech(self.session_id, timeline)
+            except Exception:
+                pass
         b64 = base64.b64encode(audio_file.read_bytes()).decode("ascii")
         play_res = self.controller._eval_session(
             self.session_id,
@@ -338,6 +496,10 @@ class LiveVoiceLoopSession:
             )
         except Exception:
             pass
+        if llm_res.get("summoned_real_agent"):
+            self.status = "handed_off_to_agent"
+            self._stop_evt.set()
+            return dur
         self.status = "listening"
         return dur
 
@@ -346,13 +508,18 @@ class LiveVoiceLoopSession:
             "session_id": self.session_id,
             "identity_id": self.identity.get("identity_id", ""),
             "identity_name": self.identity.get("display_name", ""),
+            "backend": self.backend,
+            "local_model_id": self.local_model_id,
             "status": self.status,
             "running": self.status in ("starting", "listening", "thinking", "speaking"),
             "requested_device": self.requested_device,
             "active_device": self.active_device,
             "tts_mode": self.tts_mode,
             "kokoro_voice": self.kokoro_voice,
-            "touches_discrete_gpu": False,
+            "touches_discrete_gpu": self.backend == "model_manager",
+            "memory_bridge_enabled": self.allow_memory_bridge,
+            "memory_hits_used": self.memory_hits_used,
+            "escalations_count": self.escalations_count,
             "load_sec": self.load_sec,
             "turns_count": self.turns_count,
             "last_heard": self.last_heard,
@@ -366,7 +533,7 @@ class LiveVoiceLoopSession:
 
 
 class MeetVoiceLoopManager:
-    """Manages active real-time OpenVINO GPU.0 / NPU voice loops across Meet sessions."""
+    """Manages active real-time memory-backed local voice loops across Meet sessions."""
 
     def __init__(self, controller: Any) -> None:
         self.controller = controller
@@ -377,11 +544,15 @@ class MeetVoiceLoopManager:
         self,
         *,
         session_id: str,
+        backend: str = "model_manager",
         device: str = "GPU.0",
+        local_endpoint: str = "",
+        local_model_id: str = "",
         tts_mode: str = "fast_kokoro",
         kokoro_voice: str = "af_heart",
         system_prompt: str = "",
         pause_sec: float = 1.05,
+        allow_memory_bridge: bool = True,
     ) -> dict[str, Any]:
         meeting = self.controller.vault.get_meeting(session_id)
         if not meeting:
@@ -397,11 +568,15 @@ class MeetVoiceLoopManager:
             controller=self.controller,
             session_id=session_id,
             identity=ident,
+            backend=backend,
             device=device,
+            local_endpoint=local_endpoint,
+            local_model_id=local_model_id,
             tts_mode=tts_mode,
             kokoro_voice=kokoro_voice,
             system_prompt=system_prompt,
             pause_sec=pause_sec,
+            allow_memory_bridge=allow_memory_bridge,
         )
         res = loop.start()
         if res.get("running"):

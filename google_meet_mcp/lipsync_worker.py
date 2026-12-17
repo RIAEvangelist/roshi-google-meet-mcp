@@ -576,6 +576,156 @@ def build_neural_avatar_rig(
     return manifest
 
 
+def run_tier3_stream_worker(
+    *,
+    portrait_path: Path,
+    model_dir: Path,
+    tier: str = "tier3_discrete_gpu",
+    width: int = 480,
+    height: int = 360,
+    jpeg_quality: int = 84,
+    crop_y: float = 0.14,
+) -> int:
+    """Continuous JSONL stdin/stdout frame-by-frame LivePortrait 3D neural streamer (Tier 3)."""
+    import base64
+    import io
+    import numpy as np
+    import onnxruntime as ort
+    from PIL import Image, ImageOps
+
+    try:
+        src = Path(portrait_path).expanduser().resolve()
+        if not src.is_file():
+            print(json.dumps({"ready": False, "error": f"Portrait image not found: {src}"}), flush=True)
+            return 1
+        mdir = Path(model_dir).expanduser().resolve()
+        for req in (
+            "appearance_feature_extractor.onnx",
+            "motion_extractor.onnx",
+            "stitching_eye.onnx",
+            "stitching_lip.onnx",
+            "stitching_stitching.onnx",
+            "warping_spade.onnx",
+        ):
+            if not (mdir / req).is_file():
+                print(json.dumps({"ready": False, "error": f"Missing LivePortrait ONNX model: {mdir / req}"}), flush=True)
+                return 1
+
+        providers, dev_info = select_ort_providers(tier)
+
+        def _make_sess(filename: str) -> Any:
+            so = ort.SessionOptions()
+            so.enable_mem_pattern = False
+            so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            return ort.InferenceSession(str(mdir / filename), sess_options=so, providers=providers)
+
+        app_sess = _make_sess("appearance_feature_extractor.onnx")
+        mot_sess = _make_sess("motion_extractor.onnx")
+        eye_sess = _make_sess("stitching_eye.onnx")
+        lip_sess = _make_sess("stitching_lip.onnx")
+        st_sess = _make_sess("stitching_stitching.onnx")
+        warp_sess = _make_sess("warping_spade.onnx")
+
+        with Image.open(src) as im_raw:
+            im_rgb = ImageOps.exif_transpose(im_raw).convert("RGB")
+            sq = ImageOps.fit(im_rgb, (256, 256), method=Image.Resampling.LANCZOS, centering=(0.5, 0.25))
+
+        arr = np.asarray(sq, dtype=np.float32) / 255.0
+        inp = np.transpose(arr, (2, 0, 1))[None, ...]
+
+        f3d = app_sess.run(None, {"source_image": inp})[0]
+        pitch_l, yaw_l, roll_l, t_s, exp_s, scale_s, kp_s_raw = mot_sess.run(None, {"x": inp})
+        pitch_s = _headpose_pred_to_degree(pitch_l)
+        yaw_s = _headpose_pred_to_degree(yaw_l)
+        roll_s = _headpose_pred_to_degree(roll_l)
+        kp_canon = kp_s_raw.reshape(1, 21, 3)
+        exp_canon = exp_s.reshape(1, 21, 3)
+        kp_source = _transform_keypoint(kp_canon, pitch_s, yaw_s, roll_s, t_s, exp_canon, scale_s)
+        kp_src_flat = kp_source.reshape(1, 63)
+
+        print(
+            json.dumps(
+                {
+                    "ready": True,
+                    "tier": tier,
+                    "device_name": dev_info["device_name"],
+                    "provider": dev_info["provider"],
+                    "touches_discrete_gpu": dev_info["touches_discrete_gpu"],
+                }
+            ),
+            flush=True,
+        )
+    except Exception as exc:
+        print(json.dumps({"ready": False, "error": str(exc)}), flush=True)
+        return 1
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            print(json.dumps({"ok": False, "error": "invalid_json"}), flush=True)
+            continue
+
+        cmd = str(req.get("cmd") or "frame").strip().lower()
+        if cmd in ("quit", "stop", "exit"):
+            print(json.dumps({"ok": True, "stopped": True}), flush=True)
+            break
+
+        try:
+            t0 = time.perf_counter()
+            d_pitch = float(req.get("d_pitch", 0.0))
+            d_yaw = float(req.get("d_yaw", 0.0))
+            d_roll = float(req.get("d_roll", 0.0))
+            eye_blink = max(0.0, min(1.0, float(req.get("eye_blink", 0.0))))
+            lip_open = max(0.0, min(1.0, float(req.get("lip_open", 0.0))))
+            lip_wide = max(0.0, min(1.0, float(req.get("lip_wide", 0.0))))
+            gaze_x = max(-1.0, min(1.0, float(req.get("gaze_x", 0.0))))
+
+            exp_d = exp_canon.copy()
+            if abs(gaze_x) > 0.02:
+                exp_d[0, 11, 0] += gaze_x * 0.0065
+                exp_d[0, 15, 0] += gaze_x * 0.0065
+            if lip_open > 0.02:
+                exp_d[0, 19, 1] += lip_open * 0.030
+                exp_d[0, 20, 0] += (lip_wide - 0.35) * 0.016
+                exp_d[0, 20, 1] -= lip_open * 0.004
+
+            kp_d = _transform_keypoint(kp_canon, pitch_s + d_pitch, yaw_s + d_yaw, roll_s + d_roll, t_s, exp_d, scale_s)
+
+            if eye_blink > 0.02:
+                open_amt = max(0.0, 0.35 * (1.0 - eye_blink))
+                c_eye = np.array([[0.35, 0.35, open_amt]], dtype=np.float32)
+                feat_eye = np.concatenate([kp_src_flat, c_eye], axis=1)
+                kp_d = kp_d + eye_sess.run(None, {"feat": feat_eye})[0].reshape(1, 21, 3)
+
+            if lip_open > 0.02:
+                c_lip = np.array([[0.05, min(0.62, lip_open * 0.60)]], dtype=np.float32)
+                feat_lip = np.concatenate([kp_src_flat, c_lip], axis=1)
+                kp_d = kp_d + lip_sess.run(None, {"feat": feat_lip})[0].reshape(1, 21, 3)
+
+            feat_st = np.concatenate([kp_src_flat, kp_d.reshape(1, 63)], axis=1)
+            delta_st = st_sess.run(None, {"feat": feat_st})[0]
+            kp_d = kp_d + delta_st[:, :63].reshape(1, 21, 3)
+            kp_d[:, :, 0:2] += delta_st[:, 63:65][:, None, :]
+
+            out_tensor = warp_sess.run(None, {"feature_3d": f3d, "kp_source": kp_source, "kp_driving": kp_d})[0]
+            rgb512 = np.clip(np.transpose(out_tensor[0], (1, 2, 0)) * 255.0, 0, 255).astype(np.uint8)
+            im512 = Image.fromarray(rgb512)
+            im_meet = ImageOps.fit(im512, (int(width), int(height)), method=Image.Resampling.BILINEAR, centering=(0.5, float(crop_y)))
+            buf = io.BytesIO()
+            im_meet.save(buf, format="JPEG", quality=int(jpeg_quality))
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            render_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            print(json.dumps({"ok": True, "jpeg_b64": b64, "render_ms": render_ms}), flush=True)
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), flush=True)
+
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Roshi Google Meet LivePortrait ONNX Neural Rig Worker")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -593,6 +743,16 @@ def main(argv: list[str] | None = None) -> int:
     p_rig.add_argument("--crop-y", type=float, default=0.16)
     p_rig.add_argument("--ear-twitch", action="store_true")
     p_rig.add_argument("--force", action="store_true")
+
+    p_stream = sub.add_parser("stream-tier3", help="Continuous JSONL frame-by-frame LivePortrait 3D neural streamer")
+    p_stream.add_argument("--portrait", required=True)
+    p_stream.add_argument("--model-dir", required=True)
+    p_stream.add_argument("--tier", default="tier3_discrete_gpu")
+    p_stream.add_argument("--width", type=int, default=480)
+    p_stream.add_argument("--height", type=int, default=360)
+    p_stream.add_argument("--quality", type=int, default=84)
+    p_stream.add_argument("--crop-y", type=float, default=0.14)
+    p_stream.add_argument("--ear-twitch", action="store_true")
 
     args = parser.parse_args(argv)
     if args.cmd == "probe":
@@ -616,6 +776,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(result))
         return 0
+
+    if args.cmd == "stream-tier3":
+        return run_tier3_stream_worker(
+            portrait_path=Path(args.portrait),
+            model_dir=Path(args.model_dir),
+            tier=args.tier,
+            width=args.width,
+            height=args.height,
+            jpeg_quality=args.quality,
+            crop_y=args.crop_y,
+        )
     return 1
 
 

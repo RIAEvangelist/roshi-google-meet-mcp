@@ -444,3 +444,185 @@ def test_resilient_virtual_mic_and_single_owner_session_reuse(tmp_path: Path, mo
     assert res["status"] == "reused_active"
     assert res["session"]["session_id"] == existing["session_id"]
     assert res["browser_result"]["tab_id"] == 4242
+
+
+def test_tier3_streamer_headroom_cascade(tmp_path: Path, monkeypatch):
+    import google_meet_mcp.tier3_streamer as t3mod
+
+    cfg = tmp_path / "state"
+    avatar = _make_sample_png(tmp_path / "portrait_t3.png")
+    upsert_identity(
+        identity_id="ai-alpha",
+        display_name="Alpha (AI)",
+        email="alpha@example.com",
+        avatar_image_path=str(avatar),
+        config_dir=cfg,
+    )
+    ctrl = MeetController(config_dir=cfg, vault_dir=tmp_path / "vault", avatars_dir=tmp_path / "avatars", audio_dir=tmp_path / "audio")
+    m = ctrl.vault.create_meeting(
+        meeting_code="abc-defg-hij",
+        meeting_url="https://meet.google.com/abc-defg-hij",
+        identity_id="ai-alpha",
+        identity_email="alpha@example.com",
+        identity_name="Alpha (AI)",
+    )
+    sid = m["session_id"]
+
+    # Simulate busy discrete RTX GPU (97% util, 1800 MB free): Tier 3 MUST cascade safely to Tier 2
+    monkeypatch.setattr(
+        t3mod,
+        "probe_gpu",
+        lambda: {"available": True, "discrete_gpu_busy": True, "best_utilization_pct": 97, "best_free_vram_mb": 1800},
+    )
+    res = ctrl.tier3_streams.start_stream(sid, target_fps=20)
+    assert res["status"] == "cascaded_to_tier2"
+    assert res["streaming"] is False
+    assert "Tier 2" in res["fallback_reason"]
+    assert ctrl.tier3_streams.status(sid)["streaming"] is False
+
+
+def test_shared_memory_bridge_and_local_guardrails(tmp_path: Path):
+    import sqlite3
+
+    from google_meet_mcp.memory_bridge import SharedMemoryBridge, chat_local_openai_endpoint, is_loopback_url
+
+    # Enforce 100% local / $0 paid API loopback guard
+    assert is_loopback_url("http://127.0.0.1:8788") is True
+    assert is_loopback_url("https://roshi.models.local") is True
+    assert is_loopback_url("https://api.openai.com/v1") is False
+    assert is_loopback_url("https://generativelanguage.googleapis.com") is False
+    blocked = chat_local_openai_endpoint(endpoint="https://api.openai.com", model_id="x", messages=[{"role": "user", "content": "hi"}])
+    assert blocked["ok"] is False
+    assert "non-local" in blocked["error"].lower()
+
+    # Build synthetic read-only sibling SQLite memory vaults
+    em_db = tmp_path / "emissary.db"
+    c1 = sqlite3.connect(em_db)
+    c1.execute("CREATE TABLE people (display_name TEXT, role TEXT, notes TEXT)")
+    c1.execute("INSERT INTO people VALUES ('Jordan', 'Engineer', 'Working on orbital telemetry hardware')")
+    c1.execute("CREATE TABLE commitments (title TEXT, status TEXT, notes TEXT)")
+    c1.execute("INSERT INTO commitments VALUES ('Ship orbital telemetry update', 'open', 'Due Friday')")
+    c1.execute("CREATE VIRTUAL TABLE emissary_fts USING fts5(title, body)")
+    c1.execute("INSERT INTO emissary_fts VALUES ('Telemetry Plan', 'Check orbital telemetry latency budget')")
+    c1.commit()
+    c1.close()
+
+    uh_db = tmp_path / "unified_history.db"
+    c2 = sqlite3.connect(uh_db)
+    c2.execute("CREATE TABLE memories (title TEXT, project_name TEXT, content TEXT)")
+    c2.execute("INSERT INTO memories VALUES ('Telemetry Budget', 'OrbitalSim', 'Keep telemetry pipeline strictly local and zero-cloud')")
+    c2.execute("CREATE VIRTUAL TABLE messages_fts USING fts5(project_name, title, author_role, text_content)")
+    c2.execute("INSERT INTO messages_fts VALUES ('OrbitalSim', 'Architecture', 'user', 'Telemetry must run locally with zero paid APIs')")
+    c2.commit()
+    c2.close()
+
+    vault = MeetVault(vault_dir=tmp_path / "vault", config_dir=tmp_path / "state")
+    bridge = SharedMemoryBridge(vault=vault, emissary_db_path=em_db, unified_history_db_path=uh_db)
+    st = bridge.status()
+    assert st["has_memory"] is True
+    assert "emissary" in st["available_sources"]
+    assert "unified_history" in st["available_sources"]
+
+    hits = bridge.search_memories("orbital telemetry", speakers=["Jordan"], limit=6)
+    assert hits["count"] >= 2
+    ctx = bridge.build_memory_context("orbital telemetry", speakers=["Jordan"])
+    assert "LOCAL SHARED MEMORY" in ctx
+    assert "telemetry" in ctx.lower()
+
+    # Verify memory gate blocks memoryless local stand-in LLM
+    cfg = tmp_path / "state"
+    upsert_identity(identity_id="ai-alpha", display_name="Alpha (AI)", email="alpha@example.com", config_dir=cfg)
+    pol = load_policy(cfg)
+    pol.allow_shared_memory_bridge = False
+    pol.require_memory_for_local_llm = True
+    save_policy(pol, cfg)
+    ctrl = MeetController(config_dir=cfg, vault_dir=tmp_path / "vault", avatars_dir=tmp_path / "avatars", audio_dir=tmp_path / "audio")
+    m = ctrl.vault.create_meeting(
+        meeting_code="abc-defg-hij",
+        meeting_url="https://meet.google.com/abc-defg-hij",
+        identity_id="ai-alpha",
+        identity_email="alpha@example.com",
+        identity_name="Alpha (AI)",
+    )
+    loop_res = ctrl.voice_loops.start_loop(session_id=m["session_id"], backend="model_manager")
+    assert loop_res["status"] == "blocked_no_memory"
+    assert loop_res["running"] is False
+
+
+def test_opt_in_person_recognition_voiceprint_and_multimodal_fusion(tmp_path: Path):
+    from google_meet_mcp.person_recognition import PersonRecognitionManager
+
+    def _make_voice_wav(path: Path, f1: float, f2: float) -> Path:
+        rate = 16000
+        n = int(rate * 0.7)
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(rate)
+            buf = bytearray()
+            for i in range(n):
+                t = i / rate
+                sig = 0.55 * math.sin(2.0 * math.pi * f1 * t) + 0.30 * math.sin(2.0 * math.pi * f2 * t)
+                buf.extend(struct.pack("<h", int(30000 * sig)))
+            wf.writeframes(bytes(buf))
+        return path
+
+    cfg = tmp_path / "state"
+    mgr = PersonRecognitionManager(vault_dir=tmp_path / "vault", config_dir=cfg, cache_dir=tmp_path / "cache")
+
+    # Default policy MUST block face and voice recognition until explicitly opted in
+    wav_a = _make_voice_wav(tmp_path / "voice_a.wav", 135.0, 420.0)
+    wav_b = _make_voice_wav(tmp_path / "voice_b.wav", 295.0, 1480.0)
+    with pytest.raises(PolicyViolationError):
+        mgr.enroll_person(person_id="alice", display_name="Alice", voice_audio_path=str(wav_a))
+
+    # Opt in explicitly
+    pol = load_policy(cfg)
+    pol.allow_face_recognition = True
+    pol.allow_voice_recognition = True
+    save_policy(pol, cfg)
+
+    en_a = mgr.enroll_person(
+        person_id="alice",
+        display_name="Alice",
+        voice_audio_path=str(wav_a),
+        face_embedding_override=[1.0, 0.0, 0.0, 0.0],
+    )
+    en_b = mgr.enroll_person(
+        person_id="bob",
+        display_name="Bob",
+        voice_audio_path=str(wav_b),
+        face_embedding_override=[0.0, 1.0, 0.0, 0.0],
+    )
+    assert en_a["ok"] is True and en_b["ok"] is True
+    assert len(mgr.list_people()) == 2
+
+    # Distinct synthetic voice samples must match the right speaker
+    wav_a_test = _make_voice_wav(tmp_path / "voice_a_test.wav", 138.0, 430.0)
+    wav_b_test = _make_voice_wav(tmp_path / "voice_b_test.wav", 290.0, 1460.0)
+    match_a = mgr.identify_voice(wav_a_test)
+    match_b = mgr.identify_voice(wav_b_test)
+    assert match_a["matched"] is True and match_a["person_id"] == "alice"
+    assert match_b["matched"] is True and match_b["person_id"] == "bob"
+
+    # Shared-camera fusion: Meet caption says Account Alice, both Alice & Bob on camera, Bob speaks!
+    visible = [
+        {"person_id": "alice", "display_name": "Alice", "matched": True, "confidence": 0.91, "position": "left", "lip_motion_score": 0.01},
+        {"person_id": "bob", "display_name": "Bob", "matched": True, "confidence": 0.89, "position": "right", "lip_motion_score": 0.08},
+    ]
+    fused_both = mgr.fuse_active_speaker(meet_caption_speaker="Alice", face_people=visible, voice_match=match_b)
+    assert fused_both["speaker_name"] == "Bob"
+    assert fused_both["provenance"] == "face+voice"
+    assert fused_both["position"] == "right"
+
+    fused_lip = mgr.fuse_active_speaker(meet_caption_speaker="Alice", face_people=visible, voice_match=None)
+    assert fused_lip["speaker_name"] == "Bob"
+    assert fused_lip["provenance"] == "face_lip"
+
+    fused_fallback = mgr.fuse_active_speaker(meet_caption_speaker="Host Account", face_people=[], voice_match=None)
+    assert fused_fallback["speaker_name"] == "Host Account"
+    assert fused_fallback["provenance"] == "meet_caption_only"
+
+    forgot = mgr.forget_person("bob")
+    assert forgot["removed"] is True
+    assert len(mgr.list_people()) == 1

@@ -397,7 +397,16 @@ STUDIO_HTML = r"""<!DOCTYPE html>
         <div id="lipsyncSummary" class="muted">Loading No-GPU / iGPU+NPU / Discrete GPU status…</div>
         <div class="stage-controls" style="margin-top:8px;">
           <button class="btn cyan" onclick="previewTier2('liveportrait_onnx')">Preview Tier 2 (LivePortrait iGPU)</button>
-          <button class="btn" onclick="previewTier2('musetalk')">Preview Tier 3 (MuseTalk RTX)</button>
+          <button class="btn" id="startTier3Btn" title="Start continuous 20 FPS discrete-GPU neural stream (auto-cascades to Tier 2 if RTX busy)">⚡ Tier 3 Stream</button>
+          <button class="btn" id="stopTier3Btn" style="display:none;">⏹ Stop Tier 3</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Shared Memory & People (Local)</h2>
+        <div id="memoryPeopleBox" class="muted">Loading local memory vaults & opt-in person recognition…</div>
+        <div class="stage-controls" style="margin-top:8px;">
+          <button class="btn" id="scanParticipantsBtn" title="Opt-in local multi-face identification on active Meet call">👁 Identify On-Cam</button>
         </div>
       </div>
 
@@ -930,12 +939,22 @@ async function refreshAll() {
       <div><b>Model Manager:</b> ${ls.model_manager_online ? 'Online' : 'Offline'} · <b>ffmpeg:</b> ${ls.ffmpeg_available ? '✓' : 'missing'}</div>
     `;
 
+    // Shared Memory & Opt-In People Recognition
+    const mem = st.shared_memory || {};
+    const pr = st.person_recognition || {};
+    document.getElementById('memoryPeopleBox').innerHTML = `
+      <div><b>Shared Memory Vaults:</b> ${mem.has_memory ? esc((mem.available_sources || []).join(', ')) : 'None detected'} (Read-Only, $0 Local)</div>
+      <div><b>Face Recognition:</b> ${pr.allow_face_recognition ? '<span style="color:var(--green)">Opted-In</span>' : 'OFF (Policy)'} · Models: ${pr.face_models && pr.face_models.ready ? 'Ready' : 'Not installed'}</div>
+      <div><b>Voiceprint ID:</b> ${pr.allow_voice_recognition ? '<span style="color:var(--green)">Opted-In</span>' : 'OFF (Policy)'} · Enrolled: <b>${pr.enrolled_count || 0}</b></div>
+    `;
+
     // Policy
     const pol = st.policy || {};
     document.getElementById('policyBox').innerHTML = `
       <div>Join Confirm Gate: <b>${pol.require_confirm_before_join ? 'ON' : 'OFF'}</b></div>
       <div>Speak Approval Gate: <b>${pol.require_confirm_before_speak ? 'ON' : 'OFF'}</b></div>
       <div>Honest AI Disclosure: <b>${pol.ai_disclosure_required ? 'ON' : 'OFF'}</b></div>
+      <div>Local LLM Memory Gate: <b>${pol.require_memory_for_local_llm ? 'ON' : 'OFF'}</b></div>
       <div>Barge-In Auto-Mute: <b>${pol.barge_in_auto_mute ? 'ON' : 'OFF'}</b></div>
       <div>CLI Policy Lock: <b>${pol.cli_locked ? 'LOCKED' : 'Unlocked'}</b></div>
     `;
@@ -1083,6 +1102,44 @@ document.getElementById('stopVoiceLoopBtn').onclick = async () => {
     document.getElementById('startVoiceLoopBtn').style.display = '';
     logStatus('Live Voice Loop stopped.');
   } catch (e) { logStatus('Stop error: ' + e.message); }
+};
+document.getElementById('startTier3Btn').onclick = async () => {
+  if (!S.selectedSessionId) { logStatus('Join or select an active Meet session first.'); return; }
+  setLoading(true, 'Checking discrete GPU headroom for Tier 3…');
+  try {
+    const res = await api('/api/v1/meetings/' + encodeURIComponent(S.selectedSessionId) + '/tier3', {
+      method: 'POST', body: JSON.stringify({ action: 'start', target_fps: 20 })
+    });
+    if (res.streaming) {
+      document.getElementById('startTier3Btn').style.display = 'none';
+      document.getElementById('stopTier3Btn').style.display = '';
+      logStatus('Tier 3 continuous neural stream ACTIVE on ' + (res.device_name || 'RTX GPU') + '.');
+    } else {
+      logStatus('Tier 3: ' + (res.fallback_reason || res.error || res.status));
+    }
+  } catch (e) { logStatus('Tier 3 error: ' + e.message); }
+  finally { setLoading(false); }
+};
+document.getElementById('stopTier3Btn').onclick = async () => {
+  if (!S.selectedSessionId) return;
+  try {
+    await api('/api/v1/meetings/' + encodeURIComponent(S.selectedSessionId) + '/tier3', {
+      method: 'POST', body: JSON.stringify({ action: 'stop' })
+    });
+    document.getElementById('stopTier3Btn').style.display = 'none';
+    document.getElementById('startTier3Btn').style.display = '';
+    logStatus('Tier 3 stream stopped (smoothly back on Tier 2 iGPU rig).');
+  } catch (e) { logStatus('Tier 3 stop error: ' + e.message); }
+};
+document.getElementById('scanParticipantsBtn').onclick = async () => {
+  if (!S.selectedSessionId) { logStatus('Join or select an active Meet session first.'); return; }
+  try {
+    const res = await api('/api/v1/meetings/' + encodeURIComponent(S.selectedSessionId) + '/identify-participants', {
+      method: 'POST', body: '{}'
+    });
+    const names = (res.visible_people || []).map(p => p.display_name + ' (' + p.position + ')').join(', ');
+    logStatus('On-camera recognition: ' + (names || 'no remote faces detected'));
+  } catch (e) { logStatus('Recognition: ' + e.message); }
 };
 document.getElementById('prepAvatarBtn').onclick = async () => {
   if (!S.selectedIdentityId) { logStatus('Select an AI identity first.'); return; }
@@ -1381,6 +1438,9 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
                         "lipsync": probe_lipsync_capabilities(),
                         "ecosystem": get_ecosystem_status(),
                         "vault": self.controller.vault.stats(),
+                        "shared_memory": self.controller.memory_bridge.status(),
+                        "person_recognition": self.controller.people.status(),
+                        "tier3_streams": self.controller.tier3_streams.status(),
                     }
                 )
                 return
@@ -1465,6 +1525,16 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/search":
                 q = (qs.get("q") or [""])[0]
                 self._send_json(self.controller.vault.search(q, limit=40))
+                return
+
+            if path == "/api/v1/memory/search":
+                q = (qs.get("q") or [""])[0]
+                lim = int((qs.get("limit") or ["8"])[0])
+                self._send_json(self.controller.memory_bridge.search_memories(q, limit=lim))
+                return
+
+            if path == "/api/v1/people":
+                self._send_json({"status": self.controller.people.status(), "people": self.controller.people.list_people()})
                 return
 
             if path == "/api/v1/calendar/upcoming":
@@ -1660,7 +1730,10 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
                 if act == "start":
                     res = self.controller.voice_loops.start_loop(
                         session_id=sid,
+                        backend=str(body.get("backend") or "model_manager"),
                         device=str(body.get("device") or "GPU.0"),
+                        local_endpoint=str(body.get("local_endpoint") or ""),
+                        local_model_id=str(body.get("local_model_id") or ""),
                         tts_mode=str(body.get("tts_mode") or "fast_kokoro"),
                         kokoro_voice=str(body.get("kokoro_voice") or "af_heart"),
                         system_prompt=str(body.get("system_prompt") or ""),
@@ -1671,6 +1744,62 @@ class MeetDashboardHandler(BaseHTTPRequestHandler):
                 else:
                     res = self.controller.voice_loops.status(sid)
                 self._send_json(res)
+                return
+
+            if path.startswith("/api/v1/meetings/") and path.endswith("/tier3"):
+                sid = urllib.parse.unquote(path[len("/api/v1/meetings/") : -len("/tier3")].strip("/"))
+                act = str(body.get("action") or "status").strip().lower()
+                if act == "start":
+                    res = self.controller.tier3_streams.start_stream(sid, target_fps=int(body.get("target_fps") or 20))
+                elif act == "stop":
+                    res = self.controller.tier3_streams.stop_stream(sid)
+                else:
+                    res = self.controller.tier3_streams.status(sid)
+                self._send_json(res)
+                return
+
+            if path.startswith("/api/v1/meetings/") and path.endswith("/identify-participants"):
+                sid = urllib.parse.unquote(path[len("/api/v1/meetings/") : -len("/identify-participants")].strip("/"))
+                self._send_json(self.controller.identify_meeting_participants(sid))
+                return
+
+            if path == "/api/v1/memory/escalate":
+                act = str(body.get("action") or "ask").strip().lower()
+                target = str(body.get("target_agent") or "kit")
+                sid = str(body.get("session_id") or "")
+                if act == "summon":
+                    self._send_json(
+                        self.controller.memory_bridge.summon_agent_to_meeting(
+                            target,
+                            session_id=sid,
+                            reason=str(body.get("reason") or ""),
+                        )
+                    )
+                else:
+                    self._send_json(
+                        self.controller.memory_bridge.ask_agent_realtime(
+                            target,
+                            str(body.get("question") or ""),
+                            session_id=sid,
+                            timeout_sec=float(body.get("timeout_sec") or 12.0),
+                        )
+                    )
+                return
+
+            if path == "/api/v1/people":
+                act = str(body.get("action") or "enroll").strip().lower()
+                if act == "forget":
+                    self._send_json(self.controller.people.forget_person(str(body.get("person_id") or "")))
+                else:
+                    self._send_json(
+                        self.controller.people.enroll_person(
+                            person_id=str(body.get("person_id") or ""),
+                            display_name=str(body.get("display_name") or ""),
+                            face_image_path=body.get("face_image_path"),
+                            voice_audio_path=body.get("voice_audio_path"),
+                            notes=str(body.get("notes") or ""),
+                        )
+                    )
                 return
 
             if path.startswith("/api/v1/meetings/") and path.endswith("/action"):

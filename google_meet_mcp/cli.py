@@ -29,6 +29,7 @@ from .lipsync_engine import (
     setup_tier2_lipsync_backend,
 )
 from .meet_controller import MeetController
+from .person_recognition import setup_face_models
 from .policy import load_policy, set_policy_cli_lock
 
 
@@ -115,6 +116,33 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("query")
     pe = sub.add_parser("export", help="Export SHA-256 verified meeting bundle")
     pe.add_argument("session_id")
+
+    # tier3, memory, people (v0.5.0)
+    pt3 = sub.add_parser("tier3", help="Inspect Tier 3 continuous discrete-GPU neural streamer status & RTX headroom")
+    t3sub = pt3.add_subparsers(dest="t3cmd", required=True)
+    t3sub.add_parser("status", help="Show active Tier 3 streams and live RTX headroom")
+
+    pm = sub.add_parser("memory", help="Query local read-only Shared Memory Bridge (Emissary + Unified Chat + Meet Vault)")
+    msub = pm.add_subparsers(dest="mcmd", required=True)
+    msub.add_parser("status", help="Show discovered local memory vaults")
+    ms = msub.add_parser("search", help="Search local shared memories")
+    ms.add_argument("query")
+    ms.add_argument("--limit", type=int, default=8)
+
+    ppl = sub.add_parser("people", help="Manage opt-in local multi-person face & voiceprint recognition (0% RTX)")
+    pplsub = ppl.add_subparsers(dest="pplcmd", required=True)
+    pplsub.add_parser("status", help="Show face/voice recognition policy & model readiness")
+    pplsub.add_parser("list", help="List enrolled people")
+    pple = pplsub.add_parser("enroll", help="Enroll a person's face photo and/or voice sample locally")
+    pple.add_argument("--id", required=True)
+    pple.add_argument("--name", required=True)
+    pple.add_argument("--face", default="")
+    pple.add_argument("--voice", default="")
+    pple.add_argument("--notes", default="")
+    pplf = pplsub.add_parser("forget", help="Remove an enrolled person")
+    pplf.add_argument("--id", required=True)
+    ppls = pplsub.add_parser("setup-models", help="Preview or download tiny OpenCV YuNet + SFace models (~37 MB CPU)")
+    ppls.add_argument("--execute", action="store_true")
 
     # hosting
     ph = sub.add_parser("hosting", help="Manage Local-Only / Intranet hosting and Studio daemon")
@@ -248,6 +276,39 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "export":
         _dump(ctrl.vault.export_meeting_bundle(args.session_id))
+        return 0
+
+    if args.cmd == "tier3":
+        if args.t3cmd == "status":
+            _dump({"streams": ctrl.tier3_streams.status(), "gpu": probe_lipsync_capabilities().get("gpu")})
+        return 0
+
+    if args.cmd == "memory":
+        if args.mcmd == "status":
+            _dump(ctrl.memory_bridge.status())
+        elif args.mcmd == "search":
+            _dump(ctrl.memory_bridge.search_memories(args.query, limit=args.limit))
+        return 0
+
+    if args.cmd == "people":
+        if args.pplcmd == "status":
+            _dump(ctrl.people.status())
+        elif args.pplcmd == "list":
+            _dump({"people": ctrl.people.list_people()})
+        elif args.pplcmd == "enroll":
+            _dump(
+                ctrl.people.enroll_person(
+                    person_id=args.id,
+                    display_name=args.name,
+                    face_image_path=args.face or None,
+                    voice_audio_path=args.voice or None,
+                    notes=args.notes,
+                )
+            )
+        elif args.pplcmd == "forget":
+            _dump(ctrl.people.forget_person(args.id))
+        elif args.pplcmd == "setup-models":
+            _dump(setup_face_models(dry_run=not args.execute))
         return 0
 
     if args.cmd == "hosting":

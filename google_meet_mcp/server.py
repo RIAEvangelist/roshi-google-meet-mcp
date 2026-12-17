@@ -42,6 +42,7 @@ from .lipsync_engine import (
     setup_tier2_lipsync_backend,
 )
 from .meet_controller import MeetController, get_browser_diagnostics
+from .person_recognition import setup_face_models
 from .policy import MeetPolicy, load_policy, save_policy
 from .process_identity import apply_current_process_identity
 from .roshi_ecosystem import ensure_service_started_via_server_manager, is_local_dashboard_healthy
@@ -402,7 +403,10 @@ def approve_queued_speech(utterance_id: str, approve: bool = True, edited_text: 
 def manage_voice_loop(
     action: str = "status",
     session_id: str = "",
+    backend: str = "model_manager",
     device: str = "GPU.0",
+    local_endpoint: str = "",
+    local_model_id: str = "",
     tts_mode: str = "fast_kokoro",
     kokoro_voice: str = "af_heart",
     system_prompt: str = "",
@@ -410,10 +414,12 @@ def manage_voice_loop(
     dry_run: bool = True,
     confirm: bool = False,
 ) -> str:
-    """Manage the sub-2-second real-time Intel `GPU.0` / `NPU` OpenVINO GenAI + Kokoro live voice loop (`action='status'|'start'|'stop'`).
+    """Manage a memory-backed local conversational voice loop (`action='status'|'start'|'stop'`, 100% local / $0 paid APIs).
 
-    Runs strictly on Intel Graphics (`GPU.0`, ~410 ms/reply) or Intel AI Boost (`NPU`) with 0% discrete NVIDIA GPU load.
-    `start` defaults to `dry_run=True` preview; pass `dry_run=False, confirm=True` when explicitly authorized.
+    Defaults to `backend='model_manager'` (a capable local model via Roshi Model Manager with SharedMemoryBridge
+    and real-time `[ASK_AGENT]` / `[SUMMON_AGENT]` escalation). Enforces `require_memory_for_local_llm` so
+    memoryless stand-ins never silently impersonate the real agent — use `listen_in_meeting` + `speak_in_meeting`
+    for Direct Real-Agent Pipe whenever no memory-backed local model is active.
     """
     act = str(action or "status").strip().lower()
     if act == "status":
@@ -431,16 +437,21 @@ def manage_voice_loop(
                     "dry_run": True,
                     "status": "preview",
                     "session_id": session_id,
+                    "backend": backend,
                     "device": device,
                     "tts_mode": tts_mode,
                     "kokoro_voice": kokoro_voice,
-                    "message": "Dry-run preview to start the live GPU.0/NPU conversational voice loop. Pass dry_run=False and confirm=True to start.",
+                    "shared_memory": _CONTROLLER.memory_bridge.status(),
+                    "message": "Dry-run preview to start the memory-backed local voice loop. Pass dry_run=False and confirm=True to start.",
                 }
             )
         return _json(
             _CONTROLLER.voice_loops.start_loop(
                 session_id=session_id,
+                backend=backend,
                 device=device,
+                local_endpoint=local_endpoint,
+                local_model_id=local_model_id,
                 tts_mode=tts_mode,
                 kokoro_voice=kokoro_voice,
                 system_prompt=system_prompt,
@@ -448,6 +459,138 @@ def manage_voice_loop(
             )
         )
     raise ValueError(f"Unknown action '{act}'. Expected: status, start, stop.")
+
+
+@mcp.tool()
+def manage_tier3_stream(
+    action: str = "status",
+    session_id: str = "",
+    target_fps: int = 20,
+    dry_run: bool = True,
+    confirm: bool = False,
+) -> str:
+    """Manage Tier 3 ('Ultra-Awesome') real-time continuous neural talking-head streaming on discrete GPU (`status`|`start`|`stop`).
+
+    Protected by a 5-second RTX VRAM & utilization watchdog: automatically cascades cleanly to Tier 2
+    iGPU/NPU whenever discrete GPU utilization >= 80% or free VRAM < 2400 MB so active GPU jobs are untouched.
+    """
+    act = str(action or "status").strip().lower()
+    if act == "status":
+        return _json(_CONTROLLER.tier3_streams.status(session_id or None))
+    if act == "stop":
+        if not session_id:
+            raise ValueError("session_id is required to stop a Tier 3 stream.")
+        return _json(_CONTROLLER.tier3_streams.stop_stream(session_id))
+    if act == "start":
+        if not session_id:
+            raise ValueError("session_id is required to start a Tier 3 stream.")
+        if dry_run or not confirm:
+            return _json(
+                {
+                    "dry_run": True,
+                    "status": "preview",
+                    "session_id": session_id,
+                    "target_fps": target_fps,
+                    "gpu": probe_lipsync_capabilities().get("gpu"),
+                    "message": "Dry-run preview for Tier 3 continuous neural stream. Pass dry_run=False and confirm=True to start (auto-cascades to Tier 2 if discrete GPU is busy).",
+                }
+            )
+        return _json(_CONTROLLER.tier3_streams.start_stream(session_id, target_fps=target_fps))
+    raise ValueError(f"Unknown action '{act}'. Expected: status, start, stop.")
+
+
+@mcp.tool()
+def query_shared_memory(query: str = "", speakers: list[str] | None = None, limit: int = 8) -> str:
+    """Read-only FTS5 recall across local Emissary, Unified Chat History, and Meet Vault memories (100% local)."""
+    if not str(query or "").strip() and not speakers:
+        return _json(_CONTROLLER.memory_bridge.status())
+    return _json(_CONTROLLER.memory_bridge.search_memories(query, speakers=speakers, limit=limit))
+
+
+@mcp.tool()
+def summon_or_ask_agent(
+    action: str = "ask",
+    target_agent: str = "kit",
+    question_or_reason: str = "",
+    session_id: str = "",
+    timeout_sec: float = 12.0,
+) -> str:
+    """Ask the real agent a real-time memory question (`action='ask'`) or summon them onto the live Meet call (`action='summon'`) via local Agent Board."""
+    act = str(action or "ask").strip().lower()
+    if act == "summon":
+        meeting = _CONTROLLER.vault.get_meeting(session_id) if session_id else None
+        return _json(
+            _CONTROLLER.memory_bridge.summon_agent_to_meeting(
+                target_agent,
+                session_id=session_id,
+                meeting_url=str((meeting or {}).get("meeting_url") or ""),
+                reason=question_or_reason,
+            )
+        )
+    if act == "ask":
+        return _json(
+            _CONTROLLER.memory_bridge.ask_agent_realtime(
+                target_agent,
+                question_or_reason,
+                session_id=session_id,
+                timeout_sec=timeout_sec,
+            )
+        )
+    raise ValueError(f"Unknown action '{act}'. Expected: ask, summon.")
+
+
+@mcp.tool()
+def manage_person_recognition(
+    action: str = "status",
+    person_id: str = "",
+    display_name: str = "",
+    face_image_path: str = "",
+    voice_audio_path: str = "",
+    notes: str = "",
+    session_id: str = "",
+    dry_run: bool = True,
+) -> str:
+    """Manage 100% local, opt-in multi-person face, lip-motion & voiceprint recognition (`status`|`list_people`|`enroll`|`forget`|`identify_frame`|`identify_voice`|`identify_meeting`|`setup_face_models`).
+
+    Runs strictly on local CPU (0% RTX load), respects CLI-lockable `allow_face_recognition` / `allow_voice_recognition`
+    policy gates, and never fabricates names for unrecognized guests (`Guest 1`, `Guest 2`).
+    """
+    act = str(action or "status").strip().lower()
+    if act == "status":
+        return _json(_CONTROLLER.people.status())
+    if act == "list_people":
+        return _json({"people": _CONTROLLER.people.list_people(), "status": _CONTROLLER.people.status()})
+    if act == "setup_face_models":
+        return _json(setup_face_models(dry_run=dry_run))
+    if act == "enroll":
+        return _json(
+            _CONTROLLER.people.enroll_person(
+                person_id=person_id,
+                display_name=display_name or person_id,
+                face_image_path=face_image_path or None,
+                voice_audio_path=voice_audio_path or None,
+                notes=notes,
+            )
+        )
+    if act == "forget":
+        if not person_id:
+            raise ValueError("person_id is required to forget a person.")
+        return _json(_CONTROLLER.people.forget_person(person_id))
+    if act == "identify_frame":
+        if not face_image_path:
+            raise ValueError("face_image_path is required for identify_frame.")
+        return _json(_CONTROLLER.people.identify_frame(image_path=face_image_path))
+    if act == "identify_voice":
+        if not voice_audio_path:
+            raise ValueError("voice_audio_path is required for identify_voice.")
+        return _json(_CONTROLLER.people.identify_voice(voice_audio_path))
+    if act == "identify_meeting":
+        if not session_id:
+            raise ValueError("session_id is required for identify_meeting.")
+        return _json(_CONTROLLER.identify_meeting_participants(session_id))
+    raise ValueError(
+        f"Unknown action '{act}'. Expected: status, list_people, enroll, forget, identify_frame, identify_voice, identify_meeting, setup_face_models."
+    )
 
 
 @mcp.tool()
@@ -495,6 +638,10 @@ def manage_policy(
     allow_auto_accept_invites: bool | None = None,
     allow_auto_join_scheduled: bool | None = None,
     allow_audio_recording: bool | None = None,
+    allow_face_recognition: bool | None = None,
+    allow_voice_recognition: bool | None = None,
+    allow_shared_memory_bridge: bool | None = None,
+    require_memory_for_local_llm: bool | None = None,
     ai_disclosure_required: bool | None = None,
     barge_in_auto_mute: bool | None = None,
     trusted_organizers: list[str] | None = None,
@@ -516,6 +663,10 @@ def manage_policy(
         "allow_auto_accept_invites": allow_auto_accept_invites,
         "allow_auto_join_scheduled": allow_auto_join_scheduled,
         "allow_audio_recording": allow_audio_recording,
+        "allow_face_recognition": allow_face_recognition,
+        "allow_voice_recognition": allow_voice_recognition,
+        "allow_shared_memory_bridge": allow_shared_memory_bridge,
+        "require_memory_for_local_llm": require_memory_for_local_llm,
         "ai_disclosure_required": ai_disclosure_required,
         "barge_in_auto_mute": barge_in_auto_mute,
         "trusted_organizers": trusted_organizers,

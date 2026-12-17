@@ -888,7 +888,7 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
   }
 
   const bridge = {
-    version: '0.4.3',
+    version: '0.5.0',
     cfg: state.cfg,
     updateConfig(nextCfg) {
       Object.assign(state.cfg, nextCfg || {});
@@ -1142,6 +1142,34 @@ MEET_BRIDGE_BOOTSTRAP_JS = r"""
           const text = lines.slice(1).join(' ').trim();
           if (text) out.push({ speaker, text, isSelf: speaker.toLowerCase() === 'you' });
         }
+      }
+      return out;
+    },
+    captureRemoteVideoFrames(maxW) {
+      const limitW = Math.max(160, Math.min(640, Number(maxW) || 320));
+      const videos = Array.from(document.querySelectorAll('video')).filter(v => v && v.videoWidth > 60 && v.videoHeight > 60 && v.readyState >= 2);
+      const out = [];
+      const c = document.createElement('canvas');
+      const g = c.getContext('2d');
+      if (!g) return out;
+      for (const v of videos) {
+        // Skip our own local self-view preview if identifiable
+        const tile = v.closest('[data-participant-id], [data-requested-participant-id], [jsname]');
+        const label = tile ? ((tile.getAttribute('aria-label') || tile.innerText || '').split('\n')[0] || '').trim().slice(0, 80) : '';
+        if (label && state.cfg.displayName && label.toLowerCase().includes(state.cfg.displayName.toLowerCase())) {
+          continue;
+        }
+        const scale = Math.min(1.0, limitW / v.videoWidth);
+        const cw = Math.max(80, Math.round(v.videoWidth * scale));
+        const ch = Math.max(60, Math.round(v.videoHeight * scale));
+        c.width = cw;
+        c.height = ch;
+        try {
+          g.drawImage(v, 0, 0, cw, ch);
+          const dataUrl = c.toDataURL('image/jpeg', 0.80);
+          out.push({ label: label || 'Remote Camera', width: cw, height: ch, jpeg_b64: dataUrl.split(',')[1] || '' });
+        } catch (e) {}
+        if (out.length >= 4) break;
       }
       return out;
     },

@@ -46,6 +46,10 @@ class MeetPolicy:
     allow_auto_accept_invites: bool = False
     allow_auto_join_scheduled: bool = False
     allow_audio_recording: bool = False
+    allow_face_recognition: bool = False
+    allow_voice_recognition: bool = False
+    allow_shared_memory_bridge: bool = True
+    require_memory_for_local_llm: bool = True
     ai_disclosure_required: bool = True
     barge_in_auto_mute: bool = True
     max_utterance_chars: int = 800

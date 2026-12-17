@@ -34,6 +34,8 @@ from .lipsync_engine import (
     resolve_effective_video_tier,
 )
 from .meet_bridge_js import build_bootstrap_call_js, build_preload_media_hook_js
+from .memory_bridge import SharedMemoryBridge
+from .person_recognition import PersonRecognitionManager
 from .policy import MeetPolicy, PolicyViolationError, load_policy
 from .roshi_ecosystem import (
     get_ecosystem_status,
@@ -41,6 +43,7 @@ from .roshi_ecosystem import (
     publish_agent_board_event,
     synthesize_via_speech_daemon,
 )
+from .tier3_streamer import Tier3StreamManager
 from .twin_bridge_client import (
     TwinBridgeClient,
     TwinBridgeInstalledButUnavailableError,
@@ -131,6 +134,9 @@ class MeetController:
         self.avatars_dir = avatars_dir
         self.audio_dir = audio_dir
         self._active_tabs: dict[str, dict[str, Any]] = {}
+        self.memory_bridge = SharedMemoryBridge(vault=self.vault)
+        self.people = PersonRecognitionManager(vault_dir=vault_dir, config_dir=config_dir)
+        self.tier3_streams = Tier3StreamManager(self)
         self.voice_loops = MeetVoiceLoopManager(self)
 
     def _policy(self) -> MeetPolicy:
@@ -426,8 +432,15 @@ class MeetController:
                 "require_confirm_before_speak": pol.require_confirm_before_speak,
                 "ai_disclosure_required": pol.ai_disclosure_required,
                 "allow_audio_recording": pol.allow_audio_recording,
+                "allow_face_recognition": pol.allow_face_recognition,
+                "allow_voice_recognition": pol.allow_voice_recognition,
+                "allow_shared_memory_bridge": pol.allow_shared_memory_bridge,
+                "require_memory_for_local_llm": pol.require_memory_for_local_llm,
                 "cli_locked": pol.cli_locked,
             },
+            "shared_memory": self.memory_bridge.status(),
+            "person_recognition": self.people.status(),
+            "tier3_streams": self.tier3_streams.status(),
             "lipsync": {
                 "tiers": lipsync["tiers"],
                 "tier1_ready": lipsync["tier1_ready"],
@@ -899,122 +912,10 @@ class MeetController:
             self.voice_loops.stop_loop(session_id)
         except Exception:
             pass
-
-    @classmethod
-    def _list_open_tabs(cls, client: TwinBridgeClient, *, timeout: float = 6.0) -> list[dict[str, Any]]:
         try:
-            res = client.dispatch("tabs.list", {}, timeout=timeout)
-            tabs = (res or {}).get("tabs") if isinstance(res, dict) else res
-            return [t for t in (tabs or []) if isinstance(t, dict)]
+            self.tier3_streams.stop_stream(session_id)
         except Exception:
-            return []
-
-    def _open_prehooked_meet_tab(
-        self,
-        client: TwinBridgeClient,
-        *,
-        target_url: str,
-        match_prefixes: list[str] | None,
-        boot_js: str,
-        display_name: str = "AI",
-        always_new: bool = False,
-        wait_for_ready_sec: float = 16.0,
-    ) -> tuple[int, dict[str, Any], bool]:
-        """Open or attach to a Google Meet tab with `getUserMedia` hooked BEFORE Meet loads.
-
-        For fresh tabs, opens a clean Meet landing staging tab (`https://meet.google.com/`),
-        registers ONLY the tiny (~2.5 KB) top-frame-only `preload_media_hook_js` via CDP
-        `Page.addScriptToEvaluateOnNewDocument`, navigates to `target_url`, waits for the
-        pre-join/in-call UI to finish loading, and then evaluates the full `boot_js` which
-        seamlessly attaches to the live `window.__roshiMeetMedia` canvas + masterAudioBus.
-        """
-        import time
-
-        if not always_new and match_prefixes:
-            for t in self._list_open_tabs(client):
-                t_url = str(t.get("url") or "")
-                t_status = str(t.get("status") or "").lower()
-                if t_status == "unloaded":
-                    continue
-                if any(t_url.startswith(p) for p in match_prefixes):
-                    tab_id = int(t["id"])
-                    try:
-                        client.ensure_tab(
-                            target_url,
-                            match_prefixes=match_prefixes,
-                            activate=True,
-                            timeout=15.0,
-                        )
-                    except Exception:
-                        pass
-                    boot_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0, user_gesture=True)
-                    return tab_id, (boot_res if isinstance(boot_res, dict) else {"installed": True, "reused": True}), True
-
-        # Fresh tab: stage on meet.google.com landing page, install tiny document_start media hook, then navigate
-        tab_info, _ = client.ensure_tab(
-            "https://meet.google.com/",
-            match_prefixes=["__roshi_meet_preload_staging__"],
-            activate=True,
-            timeout=25.0,
-        )
-        tab_id = int(tab_info["id"])
-        preloaded = False
-        preload_js = build_preload_media_hook_js(display_name=display_name)
-        try:
-            client.dispatch("cdp.command", {"tabId": tab_id, "method": "Page.enable", "params": {}}, timeout=8.0)
-            client.dispatch(
-                "cdp.command",
-                {"tabId": tab_id, "method": "Page.addScriptToEvaluateOnNewDocument", "params": {"source": preload_js}},
-                timeout=10.0,
-            )
-            preloaded = True
-            client.dispatch(
-                "cdp.command",
-                {"tabId": tab_id, "method": "Page.navigate", "params": {"url": target_url}},
-                timeout=10.0,
-            )
-        except Exception:
-            tab_info, _ = client.ensure_tab(
-                target_url,
-                match_prefixes=match_prefixes or ["__always_new_meet__"],
-                activate=True,
-                timeout=25.0,
-            )
-            tab_id = int(tab_info["id"])
-
-        # Wait until Meet finishes loading its pre-join or in-call controls before evaluating full boot_js
-        deadline = time.time() + max(4.0, float(wait_for_ready_sec))
-        while time.time() < deadline:
-            time.sleep(0.6)
-            try:
-                probe = self._eval_tab(
-                    client,
-                    tab_id,
-                    """(() => {
-                      const btns = Array.from(document.querySelectorAll('button, [role="button"]'))
-                        .filter(x => x.offsetParent !== null)
-                        .map(x => ((x.getAttribute('aria-label')||'') + ' ' + (x.innerText||'')).trim());
-                      const hasJoin = btns.some(t => /join now|ask to join|switch here/i.test(t));
-                      const inCall = btns.some(t => /leave call/i.test(t));
-                      return {
-                        url: location.href,
-                        readyState: document.readyState,
-                        preHooked: !!(window.__roshiMeetMedia && window.__roshiMeetMedia.hooked),
-                        hasJoin,
-                        inCall
-                      };
-                    })()""",
-                    timeout=5.0,
-                )
-                if isinstance(probe, dict) and (probe.get("hasJoin") or probe.get("inCall")):
-                    break
-            except Exception:
-                continue
-
-        eval_res = self._eval_tab(client, tab_id, boot_js, timeout=15.0, user_gesture=True)
-        boot_res = eval_res if isinstance(eval_res, dict) else {"installed": True}
-        boot_res["preloaded"] = preloaded
-        return tab_id, boot_res, False
+            pass
         leave_res: Any = {}
         with _LOCK:
             handle = self._active_tabs.pop(session_id, None)
@@ -1218,6 +1119,10 @@ class MeetController:
         audio_file = Path(str(synth["output_path"]))
         sha = _sha256_file(audio_file)
         timeline = extract_viseme_timeline(audio_file, fps=20)
+        try:
+            self.tier3_streams.notify_speech(sid, timeline)
+        except Exception:
+            pass
         b64 = base64.b64encode(audio_file.read_bytes()).decode("ascii")
         mime = "audio/wav" if audio_file.suffix.lower() == ".wav" else "audio/mpeg"
 
@@ -1453,16 +1358,33 @@ class MeetController:
                 last_cap_sig = sig
 
             if pending_speech and (now - last_speech_change) >= max(0.4, float(pause_sec)):
+                attributed = None
                 try:
-                    self.vault.add_caption(session_id=session_id, speaker=pending_speech["speaker"], text=pending_speech["text"])
+                    pol = self._policy()
+                    if pol.allow_face_recognition:
+                        vis = self.identify_meeting_participants(session_id, capture_lip_motion=False)
+                        if vis.get("ok") and vis.get("visible_people"):
+                            attributed = self.people.fuse_active_speaker(
+                                meet_caption_speaker=pending_speech["speaker"],
+                                face_people=vis["visible_people"],
+                            )
+                except Exception:
+                    attributed = None
+                final_speaker = (attributed or {}).get("speaker_name") or pending_speech["speaker"]
+                try:
+                    self.vault.add_caption(session_id=session_id, speaker=final_speaker, text=pending_speech["text"])
                 except Exception:
                     pass
-                return {
+                out = {
                     "event": "speech",
                     "session_id": session_id,
-                    "speaker": pending_speech["speaker"],
+                    "speaker": final_speaker,
+                    "meet_caption_speaker": pending_speech["speaker"],
                     "text": pending_speech["text"],
                 }
+                if attributed:
+                    out["speaker_attribution"] = attributed
+                return out
 
             # 2. Check in-call chat messages
             chat_now = _snap_chat()
@@ -1484,3 +1406,59 @@ class MeetController:
             time.sleep(max(0.15, float(poll_sec)))
 
         return {"event": "timeout", "session_id": session_id}
+
+    def identify_meeting_participants(self, session_id: str, *, capture_lip_motion: bool = True) -> dict[str, Any]:
+        """Opt-in local multi-face + lip-motion identification across remote camera tiles in a live Meet call."""
+        import time
+
+        meeting = self.vault.get_meeting(session_id)
+        if not meeting:
+            raise KeyError(f"Unknown session_id: {session_id}")
+        pol = self._policy()
+        if not pol.allow_face_recognition:
+            raise PolicyViolationError(
+                "Local face recognition is disabled by policy (`allow_face_recognition=False`)."
+            )
+
+        frames_1 = self._eval_session(
+            session_id,
+            "window.__roshiMeetBridge && window.__roshiMeetBridge.captureRemoteVideoFrames ? window.__roshiMeetBridge.captureRemoteVideoFrames(320) : []",
+            timeout=6.0,
+        )
+        if not isinstance(frames_1, list) or not frames_1:
+            return {"ok": True, "session_id": session_id, "tiles_scanned": 0, "visible_people": []}
+
+        frames_2 = None
+        if capture_lip_motion:
+            time.sleep(0.22)
+            frames_2 = self._eval_session(
+                session_id,
+                "window.__roshiMeetBridge && window.__roshiMeetBridge.captureRemoteVideoFrames ? window.__roshiMeetBridge.captureRemoteVideoFrames(320) : []",
+                timeout=6.0,
+            )
+
+        all_people: list[dict[str, Any]] = []
+        tiles_out: list[dict[str, Any]] = []
+        for idx, tile in enumerate(frames_1):
+            b64_cur = str((tile or {}).get("jpeg_b64") or "")
+            if not b64_cur:
+                continue
+            b64_prev = ""
+            if isinstance(frames_2, list) and idx < len(frames_2):
+                b64_prev = b64_cur
+                b64_cur = str((frames_2[idx] or {}).get("jpeg_b64") or b64_cur)
+            res = self.people.identify_frame(image_b64=b64_cur, prev_image_b64=b64_prev or None)
+            if res.get("ok"):
+                ppl = res.get("people") or []
+                for p in ppl:
+                    p["tile_label"] = str((tile or {}).get("label") or "Remote Camera")
+                    all_people.append(p)
+                tiles_out.append({"tile_label": str((tile or {}).get("label") or "Remote Camera"), "people": ppl})
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "tiles_scanned": len(frames_1),
+            "tiles": tiles_out,
+            "visible_people": all_people,
+            "touches_discrete_gpu": False,
+        }

@@ -1,6 +1,6 @@
 {
   "name": "roshi-google-meet-mcp",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "description": "100% local multi-AI Google Meet presence, WebRTC voice & lip-sync avatar studio.",
   "author": {
     "name": "RIAEvangelist (Roshi)",
