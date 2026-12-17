@@ -14,7 +14,12 @@
     "port": 8807,
     "hostname": "roshi.meet.local",
     "health_path": "/api/v1/health",
-    "args": ["-m", "google_meet_mcp.cli", "hosting", "start"]
+    "args": [
+      "-m",
+      "google_meet_mcp.cli",
+      "hosting",
+      "start"
+    ]
   },
   "suggestedPrompts": [
     "Set up an AI identity in Roshi's Google Meet MCP with its own email, Chrome profile, voice profile, and canonical identity portrait",

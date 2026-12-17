@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.RIAEvangelist/roshi-google-meet-mcp",
-  "description": "100% local multi-AI Google Meet MCP — per-AI email/Chrome profile/avatar identity, WebRTC mic & camera injection, raise hand, reactions, live captions, in-call chat, SHA-256 FTS5 vault, and Phase 1 + Phase 2 local real-time lip-sync studio.",
+  "description": "Local multi-AI Google Meet MCP: per-AI profiles, avatars, WebRTC audio/cam & real-time lip-sync.",
   "repository": {
     "url": "https://github.com/RIAEvangelist/roshi-google-meet-mcp",
     "source": "github"

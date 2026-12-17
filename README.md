@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.4.2-d4a853?style=flat-square" alt="Version 0.4.2" />
+  <img src="https://img.shields.io/badge/version-0.4.3-d4a853?style=flat-square" alt="Version 0.4.3" />
   <img src="https://img.shields.io/badge/python-%3E%3D3.10-38bdf8?style=flat-square" alt="Python >= 3.10" />
   <img src="https://img.shields.io/badge/MCP-stdio%20%7C%20Streamable%20HTTP-0e192b?style=flat-square" alt="MCP" />
   <img src="https://img.shields.io/badge/hosts-Hermes%20%7C%20Antigravity%20%7C%20Codex%20%7C%20Claude%20%7C%20VS%20Code-d4a853?style=flat-square" alt="Multi-AI Hosts" />
@@ -32,13 +32,16 @@
 
 <p align="center">
   <strong>Available On:</strong>
-  <a href="https://glama.ai/mcp/servers/RIAEvangelist/roshi-google-meet-mcp"><strong>Glama Directory</strong></a> ·
+  <a href="https://pypi.org/project/roshi-google-meet-mcp/">PyPI</a> ·
+  <a href="https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.RIAEvangelist/roshi-google-meet-mcp">Official MCP Registry</a> ·
+  <a href="https://github.com/RIAEvangelist/roshi-google-meet-mcp/releases">GitHub Releases</a> ·
+  <a href="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-google-meet-mcp"><strong>Glama Directory</strong></a> ·
   <a href="https://github.com/RIAEvangelist/roshi-google-meet-mcp">GitHub Repository</a>
 </p>
 
 <p align="center">
-  <a href="https://glama.ai/mcp/servers/RIAEvangelist/roshi-google-meet-mcp">
-    <img width="380" height="200" src="https://glama.ai/mcp/servers/RIAEvangelist/roshi-google-meet-mcp/badge" alt="Roshi's Google Meet MCP on Glama" />
+  <a href="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-google-meet-mcp">
+    <img width="380" height="200" src="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-google-meet-mcp/badge" alt="Roshi's Google Meet MCP on Glama" />
   </a>
 </p>
 
